@@ -45,6 +45,16 @@ sudo systemctl enable --now record-counter
 動作ログを見る: `journalctl -u record-counter -f`（Ctrl+C で抜ける）
 ※ `level` や `run` を手で使うときは先に `sudo systemctl stop record-counter`
 
-## あとで追加するもの
-- AudD のトークン → config.ini の `[audd] token =` に書くと曲名つきで登録
-- Supabase → supabase.sql を実行し、config.ini の `[supabase]` に URL と secret キー
+## AudD（曲名を自動で調べる）
+https://dashboard.audd.io/signup で登録 → ダッシュボードの API トークンをコピー。Pi で（`ここにトークン` を書きかえて）:
+```
+cd ~/record-counter
+sed -i 's|^token =.*|token = ここにトークン|' config.ini
+sudo systemctl stop record-counter
+python3 counter.py test-audd
+sudo systemctl start record-counter
+```
+未登録の盤も、次にかけたときに AudD で調べて名前を付けます（同じアルバムの別の面ならまとめます）。
+
+## Supabase（スマホで見る）
+supabase.sql を SQL Editor で実行し、config.ini の `[supabase]` に URL と secret キー。

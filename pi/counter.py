@@ -10,6 +10,7 @@
   python3 counter.py run      カウンターを動かす（普段は systemd が起動）
   python3 counter.py status   登録レコードと回数を表示
   python3 counter.py sync     いますぐクラウドへ同期
+  python3 counter.py test-audd  12秒録音して AudD で曲名が分かるか試す
 """
 import configparser
 import io
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -135,6 +137,8 @@ class DB:
           seconds INTEGER, track TEXT, synced INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS fp(hash INTEGER, side INTEGER, t INTEGER);
         CREATE INDEX IF NOT EXISTS fp_hash ON fp(hash);
+        CREATE TABLE IF NOT EXISTS ops(
+          n INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, path TEXT, body TEXT);
         """)
 
     def match(self, hashes):
@@ -201,6 +205,44 @@ class DB:
             self.c.commit()
             return self.c.execute("SELECT COUNT(*) FROM plays WHERE side_id=?", (sid,)).fetchone()[0]
 
+    # --- あとから名前が分かったときの修正（クラウドにも順番に反映する）
+    def _op(self, method, path, body=None):
+        self.c.execute("INSERT INTO ops(method,path,body) VALUES(?,?,?)",
+                       (method, path, json.dumps(body) if body is not None else None))
+
+    def rename_record(self, rid, title, artist):
+        with self.lock:
+            self.c.execute("UPDATE records SET title=?, artist=?, source='audd' WHERE id=?",
+                           (title, artist, rid))
+            # アプリで自分で名前を付けていたら上書きしない（未登録のままのときだけ）
+            self._op("PATCH", f"records?id=eq.{rid}&title=like.{urllib.parse.quote('未登録*')}",
+                     {"title": title, "artist": artist, "source": "audd"})
+            self.c.commit()
+
+    def move_side(self, num, rid, label):
+        with self.lock:
+            sid = self.c.execute("SELECT id FROM sides WHERE num=?", (num,)).fetchone()[0]
+            self.c.execute("UPDATE sides SET record_id=?, label=? WHERE num=?", (rid, label, num))
+            self._op("PATCH", f"sides?id=eq.{sid}", {"record_id": rid, "label": label})
+            self.c.commit()
+
+    def delete_record_if_empty(self, rid):
+        with self.lock:
+            if self.c.execute("SELECT COUNT(*) FROM sides WHERE record_id=?", (rid,)).fetchone()[0]:
+                return
+            self.c.execute("DELETE FROM records WHERE id=?", (rid,))
+            self._op("DELETE", f"records?id=eq.{rid}")
+            self.c.commit()
+
+    def pop_ops(self):
+        with self.lock:
+            return self.c.execute("SELECT n, method, path, body FROM ops ORDER BY n").fetchall()
+
+    def done_op(self, n):
+        with self.lock:
+            self.c.execute("DELETE FROM ops WHERE n=?", (n,))
+            self.c.commit()
+
     def rows(self, sql, args=()):
         with self.lock:
             return self.c.execute(sql, args).fetchall()
@@ -253,15 +295,20 @@ def audd_recognize(token, samples):
 
 
 # ---------------------------------------------------------------- クラウド同期 (Supabase)
-def supabase_post(url, key, table, rows):
-    headers = {"apikey": key, "Content-Type": "application/json",
-               "Prefer": "resolution=ignore-duplicates,return=minimal"}
+def supabase_req(url, key, method, path, body=None, prefer="return=minimal"):
+    headers = {"apikey": key, "Content-Type": "application/json", "Prefer": prefer}
     if key.startswith("eyJ"):
         headers["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(f"{url.rstrip('/')}/rest/v1/{table}?on_conflict=id",
-                                 data=json.dumps(rows).encode(), headers=headers, method="POST")
+    data = body.encode() if isinstance(body, str) else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(f"{url.rstrip('/')}/rest/v1/{path}", data=data,
+                                 headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=20) as r:
         r.read()
+
+
+def supabase_post(url, key, table, rows):
+    supabase_req(url, key, "POST", f"{table}?on_conflict=id", rows,
+                 prefer="resolution=ignore-duplicates,return=minimal")
 
 
 def sync_once(db, cfg):
@@ -284,7 +331,11 @@ def sync_once(db, cfg):
             supabase_post(url, key, "plays", [dict(zip(
                 ("id", "side_id", "started_at", "ended_at", "seconds", "track"), r)) for r in plays])
             db.mark_synced("plays", [r[0] for r in plays])
-        if recs or sides or plays:
+        ops = db.pop_ops()
+        for n, method, path, body in ops:
+            supabase_req(url, key, method, path, body)
+            db.done_op(n)
+        if recs or sides or plays or ops:
             log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
         return True
     except urllib.error.HTTPError as e:
@@ -333,6 +384,7 @@ class Session:
         self.pending = []        # 面が決まる前の指紋 (hashes, t0)
         self.api_tries = 0
         self.api_last = -1e9
+        self.resolve = False     # 未登録の盤に AudD で名前を付け直す
 
 
 class Counter:
@@ -388,6 +440,10 @@ class Counter:
                 if score < MATCH_STRONG:
                     self.db.add_fp(side, hashes, t0)
                 self.flush_pending()
+                info = self.db.side(side)
+                s.resolve = bool(self.token) and info[4].startswith("未登録")
+                if s.resolve:
+                    self.try_resolve(chunk)
                 return
             s.pending.append((hashes, t0))
             elapsed = len(s.audio)
@@ -399,9 +455,49 @@ class Counter:
                 if res:
                     self.side_from_api(res)
         else:
+            if s.resolve:
+                self.try_resolve(chunk)
             if side == s.side and score >= MATCH_STRONG:
                 return                                    # 学習済みの部分
             self.db.add_fp(s.side, hashes, t0)            # まだ知らない部分を覚える
+
+    @staticmethod
+    def guess_label(res):
+        tn, tt = res.get("track_number"), res.get("total_tracks")
+        if tn and tt and tt >= 2:
+            return "B" if tn > (tt + 1) // 2 else "A"
+        return None
+
+    def try_resolve(self, chunk):
+        """未登録として覚えた盤を AudD で調べ、分かったら名前を付ける"""
+        s = self.sess
+        elapsed = len(s.audio)
+        if s.api_tries >= self.max_tries or elapsed - s.api_last < self.retry_s:
+            return
+        s.api_tries += 1
+        s.api_last = elapsed
+        log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
+        res = audd_recognize(self.token, chunk[-SR * 12:])
+        if not res:
+            return
+        s.resolve = False
+        s.track = res["title"]
+        num, _, label, rid, _, _ = self.db.side(s.side)
+        title, artist = res["album"], res["artist"]
+        guess = self.guess_label(res)
+        other = self.db.find_record(title, artist)
+        if other and other[0] != rid:
+            used = {lab for _, lab, _ in self.db.sides_of(other[0])}
+            new = guess if guess and guess not in used else next(
+                (x for x in "ABCD" if x not in used), "A")
+            self.db.move_side(num, other[0], new)
+            self.db.delete_record_if_empty(rid)
+            log(f"未登録だった面は {artist} / {title} の {new}面 でした（まとめました）")
+        else:
+            self.db.rename_record(rid, title, artist)
+            if guess and guess != label:
+                self.db.move_side(num, rid, guess)
+            log(f"未登録だった盤は {artist} / {title} でした（名前を付けました）")
 
     def set_side(self, num, why):
         self.sess.side = num
@@ -417,10 +513,7 @@ class Counter:
     def side_from_api(self, res):
         title, artist = res["album"], res["artist"]
         self.sess.track = res["title"]
-        guess = None
-        tn, tt = res.get("track_number"), res.get("total_tracks")
-        if tn and tt and tt >= 2:
-            guess = "B" if tn > (tt + 1) // 2 else "A"
+        guess = self.guess_label(res)
         row = self.db.find_record(title, artist)
         if row is None:
             rid = self.db.create_record(title, artist, "audd")
@@ -487,6 +580,23 @@ def cmd_level(cfg):
         pass
 
 
+def cmd_test_audd(cfg):
+    token = cfg["audd"]["token"].strip()
+    if not token:
+        print("config.ini の [audd] token が空です")
+        return
+    q = queue.Queue()
+    threading.Thread(target=recorder, args=(cfg["audio"]["device"], q), daemon=True).start()
+    print("レコードをかけたまま待ってください。12秒録音して AudD に問い合わせます…")
+    audio = np.concatenate([q.get() for _ in range(12)])
+    res = audd_recognize(token, audio)
+    if res:
+        print(f"分かりました: {res['artist']} / {res['title']}（アルバム: {res['album']}、"
+              f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
+    else:
+        print("曲が分かりませんでした（上にエラーが出ていなければ、トークンは使えています）")
+
+
 def cmd_status(cfg):
     db = DB(cfg["storage"]["db"])
     rows = db.rows("""
@@ -509,6 +619,8 @@ def main():
         cmd_level(cfg)
     elif cmd == "status":
         cmd_status(cfg)
+    elif cmd == "test-audd":
+        cmd_test_audd(cfg)
     elif cmd == "sync":
         db = DB(cfg["storage"]["db"])
         print("同期しました" if sync_once(db, cfg) else "同期できませんでした（config.ini の supabase を確認）")
