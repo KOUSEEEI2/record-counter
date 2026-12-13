@@ -564,6 +564,49 @@ def retry_musicbrainz(db):
         time.sleep(1.1)
 
 
+def control_loop(db, cfg):
+    """アプリからの「停止」「再起動」の合図を15秒ごとに見る。Piの状態も1分ごとに知らせる"""
+    url, key = cfg["supabase"]["url"].strip(), cfg["supabase"]["key"].strip()
+    if not url or not key:
+        return
+    n = 0
+    while True:
+        try:
+            if n % 4 == 0:
+                supabase_req(url, key, "POST", "device_status?on_conflict=id",
+                             [{"id": "pi", "last_seen": now_iso(), "info": "running"}],
+                             prefer="resolution=merge-duplicates,return=minimal")
+            cmds = supabase_get(url, key, "commands?select=id,cmd,created_at&done_at=is.null&order=created_at.asc")
+            for c in cmds:
+                supabase_req(url, key, "PATCH", f"commands?id=eq.{c['id']}", {"done_at": now_iso()})
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(c["created_at"])).total_seconds()
+                if age > 600:
+                    log("古い合図なので無視しました:", c["cmd"])     # 電源が切れている間に押されたもの
+                    continue
+                log("アプリから合図:", "停止" if c["cmd"] == "shutdown" else "再起動")
+                sync_once(db, cfg)                                    # 記録を送ってから
+                supabase_req(url, key, "POST", "device_status?on_conflict=id",
+                             [{"id": "pi", "last_seen": now_iso(),
+                               "info": "shutdown" if c["cmd"] == "shutdown" else "rebooting"}],
+                             prefer="resolution=merge-duplicates,return=minimal")
+                flag = "-h" if c["cmd"] == "shutdown" else "-r"
+                r = subprocess.run(["sudo", "-n", "/usr/sbin/shutdown", flag, "now"],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    log("停止できませんでした:", r.stderr.strip())
+                return
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                log("アプリからの停止用の表がまだありません（control.sql を実行してください）")
+                time.sleep(300)
+            else:
+                log("合図の確認に失敗（あとで再試行）:", e)
+        except Exception as e:
+            log("合図の確認に失敗（あとで再試行）:", e)
+        n += 1
+        time.sleep(15)
+
+
 def sync_loop(db, cfg):
     interval = cfg.getint("supabase", "interval_seconds")
     n = 0
@@ -837,6 +880,7 @@ class Counter:
         threading.Thread(target=recorder, args=(dev, q), daemon=True).start()
         if True:   # 同期（設定があれば）と MusicBrainz の調べ直し
             threading.Thread(target=sync_loop, args=(self.db, self.cfg), daemon=True).start()
+            threading.Thread(target=control_loop, args=(self.db, self.cfg), daemon=True).start()
         log(f"待機中（機器 {dev}、しきい値 {self.thr} dB、AudD {'あり' if self.token else 'なし'}）")
         while True:
             self.feed(q.get())

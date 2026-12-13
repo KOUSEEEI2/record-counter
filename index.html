@@ -129,9 +129,11 @@ dialog input{width:100%}
     <div class="btns">
       <button class="play" id="editBtn">名前を付ける・直す</button>
       <button class="ghost" id="reload">更新</button>
+      <button class="ghost" id="piBtn">Pi の電源</button>
       <button class="ghost" id="logout">ログアウト</button>
     </div>
     <div class="note" id="mode">読み込み中…</div>
+    <div class="note" id="piStat"></div>
   </div>
 </section>
 
@@ -177,6 +179,20 @@ dialog input{width:100%}
       </span>
     </div>
   </form>
+</dialog>
+
+<dialog id="piDlg">
+  <h3>Raspberry Pi の電源</h3>
+  <p class="note" style="color:var(--mut)">合図を送ると、Pi が記録をクラウドに送ってから安全に止まります（15秒ほどで反映）。聴いている途中の面は数えられません。</p>
+  <p class="note" style="color:var(--mut)">止めたあとは、電源スイッチを一度切ってから入れ直すと起動します。</p>
+  <p class="note" id="piErr" style="color:var(--acc)"></p>
+  <div class="dact">
+    <button type="button" class="cancel" id="piCancel">キャンセル</button>
+    <span style="display:flex;gap:8px;margin-left:auto;flex-wrap:wrap">
+      <button type="button" class="cancel" data-cmd="reboot">再起動</button>
+      <button type="button" class="play" data-cmd="shutdown">停止する</button>
+    </span>
+  </div>
 </dialog>
 
 <script>
@@ -232,6 +248,7 @@ async function load(){
     recs.forEach(r=>{r.n=r.log.length;r.last=r.log[0]?.t||0;r.sides.forEach(s=>s.n=r.log.filter(l=>l.side===s.id).length)});
     if(!recs.find(r=>r.id===sel))sel=[...recs].sort((a,b)=>b.last-a.last)[0]?.id;
     $('mode').textContent='最終更新 '+fmtD(Date.now())+'（Pi は1分ごとに送ってきます）';
+    piStatus();
   }catch(e){if(e.message==='login'){show(false);$('lErr').textContent='もう一度ログインしてください';return}$('mode').textContent='読み込めませんでした: '+e.message}
   render();
 }
@@ -293,6 +310,23 @@ $('form').onsubmit=async e=>{e.preventDefault();const r=editing;if(!r)return;
     $('dlg').close();load();
   }catch(err){$('dErr').textContent=err.message==='login'?'ログインが切れました。閉じてログインし直してください':'保存できませんでした: '+err.message}
 };
+async function piStatus(){
+  try{
+    const [st]=await api('device_status?select=last_seen,info&id=eq.pi');
+    if(!st){$('piStat').textContent='Pi：まだ連絡がありません';return}
+    const age=(Date.now()-Date.parse(st.last_seen))/1000;
+    $('piStat').textContent=st.info==='shutdown'?'Pi：停止しました（'+fmtD(Date.parse(st.last_seen))+'）':st.info==='rebooting'?'Pi：再起動中…':age<180?'Pi：動いています（'+Math.max(1,Math.round(age/60))+'分以内に確認）':'Pi：連絡なし（最後 '+fmtD(Date.parse(st.last_seen))+'）';
+  }catch(e){$('piStat').textContent=e.message==='login'?'':'Pi の状態を読めません（control.sql が未実行かも）'}
+}
+$('piBtn').onclick=()=>{$('piErr').textContent='';$('piDlg').showModal()};
+$('piCancel').onclick=()=>$('piDlg').close();
+$('piDlg').querySelectorAll('[data-cmd]').forEach(b=>b.onclick=async()=>{
+  $('piErr').textContent='送っています…';
+  try{await api('commands',{method:'POST',body:JSON.stringify({cmd:b.dataset.cmd}),headers:{Prefer:'return=minimal'}});
+    $('piDlg').close();$('piStat').textContent=b.dataset.cmd==='shutdown'?'Pi：停止の合図を送りました。15秒ほどで止まります':'Pi：再起動の合図を送りました';
+    setTimeout(piStatus,30000);
+  }catch(e){$('piErr').textContent='送れませんでした: '+e.message}
+});
 load();
 setInterval(()=>{if(auth&&!document.hidden&&!$('dlg').open)load()},60000);
 }
