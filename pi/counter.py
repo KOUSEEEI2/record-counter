@@ -350,7 +350,19 @@ def musicbrainz_lookup(title, artist, isrc=None):
         for wait in (2, 5, 10, None):          # 混んでいる(503)ときは少し待ってやり直す
             try:
                 with urllib.request.urlopen(req, timeout=20) as r:
-                    return json.load(r).get("recordings") or []
+                    data = json.load(r)
+                if os.environ.get("MB_DEBUG"):
+                    with open(os.path.join(HERE, "mb_last.json"), "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=1)
+                    recs = data.get("recordings") or []
+                    rels = [rel for rc in recs for rel in rc.get("releases") or []]
+                    albums = [rel for rel in rels if (rel.get("release-group") or {}).get("primary-type") == "Album"]
+                    print(f"検索: {query}\n  曲 {len(recs)}件 / 収録盤 {len(rels)}件 / うちアルバム {len(albums)}件")
+                    for rel in rels[:8]:
+                        rg = rel.get("release-group") or {}
+                        print("   -", rel.get("title"), rel.get("date"), rel.get("status"),
+                              rg.get("primary-type"), rg.get("secondary-types"))
+                return data.get("recordings") or []
             except urllib.error.HTTPError as e:
                 if e.code != 503 or wait is None:
                     raise
@@ -825,6 +837,7 @@ def main():
     elif cmd == "status":
         cmd_status(cfg)
     elif cmd == "test-mb":
+        os.environ["MB_DEBUG"] = "1"
         print(musicbrainz_lookup(sys.argv[2], sys.argv[3]) or "見つかりませんでした")
     elif cmd == "test-audd":
         cmd_test_audd(cfg)
