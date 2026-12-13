@@ -13,15 +13,16 @@ alter table records enable row level security;
 alter table sides   enable row level security;
 alter table plays   enable row level security;
 
--- アプリ（公開キー）は読むだけ＋レコード名とA/B面の名前だけ直せる
-create policy "read records" on records for select to anon using (true);
-create policy "read sides"   on sides   for select to anon using (true);
-create policy "read plays"   on plays   for select to anon using (true);
-create policy "rename records" on records for update to anon using (true) with check (true);
-create policy "relabel sides"  on sides   for update to anon using (true) with check (true);
--- 2026年からテーブルの権限は自分で付ける必要がある
+-- 権限（2026年からテーブルごとに付ける必要がある）
 grant select, insert, update, delete on records, sides, plays to service_role;
-grant select on records, sides, plays to anon;
-grant update (title, artist) on records to anon;
-grant update (label) on sides to anon;
--- Pi は secret キーで書き込む（RLS を通らない）。secret キーは Pi の config.ini にだけ書く。
+-- 画面からの閲覧はログインした人だけ（secure.sql と同じ内容）
+
+grant select on records, sides, plays to authenticated;
+grant update (title, artist) on records to authenticated;
+grant update (label) on sides to authenticated;
+create policy "login read records" on records for select to authenticated using (true);
+create policy "login read sides"   on sides   for select to authenticated using (true);
+create policy "login read plays"   on plays   for select to authenticated using (true);
+create policy "login rename records" on records for update to authenticated using (true) with check (true);
+create policy "login relabel sides"  on sides   for update to authenticated using (true) with check (true);
+-- ※ Authentication の設定で新規登録を止めておくこと（自分以外がアカウントを作れないように）
