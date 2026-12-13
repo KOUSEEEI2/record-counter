@@ -254,24 +254,24 @@ class DB:
 
 
 # ---------------------------------------------------------------- 外部判定 (AudD)
-def to_wav(samples):
+def to_wav(samples, rate=SR):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(SR)
+        w.setframerate(rate)
         w.writeframes(samples.astype(np.int16).tobytes())
     return buf.getvalue()
 
 
-def audd_recognize(token, samples):
+def audd_recognize(token, samples, rate=SR):
     """→ dict(title, artist, album, track_number, total_tracks) か None"""
     boundary = uuid.uuid4().hex
     parts = []
     for k, v in (("api_token", token), ("return", "spotify")):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
-                 f'Content-Type: audio/wav\r\n\r\n'.encode() + to_wav(samples) + b"\r\n")
+                 f'Content-Type: audio/wav\r\n\r\n'.encode() + to_wav(samples, rate) + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     req = urllib.request.Request("https://api.audd.io/", data=b"".join(parts),
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
@@ -618,16 +618,27 @@ def cmd_test_audd(cfg):
     if not token:
         print("config.ini の [audd] token が空です")
         return
-    q = queue.Queue()
-    threading.Thread(target=recorder, args=(cfg["audio"]["device"], q), daemon=True).start()
-    print("レコードをかけたまま待ってください。12秒録音して AudD に問い合わせます…")
-    audio = np.concatenate([q.get() for _ in range(12)])
-    res = audd_recognize(token, audio)
-    if res:
-        print(f"分かりました: {res['artist']} / {res['title']}（アルバム: {res['album']}、"
-              f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
-    else:
-        print("曲が分かりませんでした（上にエラーが出ていなければ、トークンは使えています）")
+    dev = cfg["audio"]["device"]
+    if dev == "auto":
+        dev = find_capture_device() or dev
+    print(f"録音機器 {dev}。レコードをかけたまま待ってください（曲の途中がおすすめ）。")
+    print("12秒録音して、高音質と普段の音質の2通りで AudD に問い合わせます（2回分使います）…")
+    rate = 44100
+    p = subprocess.run(["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(rate), "-c", "1",
+                        "-t", "raw", "-d", "12"], capture_output=True)
+    hi = np.frombuffer(p.stdout, dtype=np.int16)
+    if len(hi) < rate * 5:
+        print("録音できませんでした:", p.stderr.decode(errors="replace").strip())
+        return
+    print(f"音の大きさ {level_db(hi):.1f} dB")
+    lo = hi[: len(hi) // 4 * 4].reshape(-1, 4).mean(axis=1)
+    for name, data, r in (("高音質 44.1kHz", hi, rate), ("普段の音質 11kHz", lo, SR)):
+        res = audd_recognize(token, data, r)
+        if res:
+            print(f"{name}: 分かりました → {res['artist']} / {res['title']}（アルバム: {res['album']}、"
+                  f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
+        else:
+            print(f"{name}: 分かりませんでした")
 
 
 def cmd_status(cfg):
