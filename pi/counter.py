@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""レコード再生カウンター（Raspberry Pi 用）
+
+音を待つ → 曲を判定（まずPi内の音声フィンガープリント、だめなら AudD）
+→ 判明したらその面を聴きながら指紋を自動登録 → 無音で区切って面ごとに +1
+→ Pi内の SQLite に記録し、設定があれば Supabase に同期。
+
+使い方:
+  python3 counter.py level    音の大きさを表示（しきい値を決める）
+  python3 counter.py run      カウンターを動かす（普段は systemd が起動）
+  python3 counter.py status   登録レコードと回数を表示
+  python3 counter.py sync     いますぐクラウドへ同期
+"""
+import configparser
+import io
+import json
+import os
+import queue
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from datetime import datetime, timezone
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SR = 11025          # 判定用のサンプリング周波数（モノラル）
+N_FFT = 1024
+HOP = 256           # 1フレーム ≒ 23ms
+PEAK_F, PEAK_T = 21, 21     # ピーク探しの範囲（周波数ビン, フレーム）
+PEAKS_PER_SEC = 18
+FANOUT = 5
+DT_MAX = 64
+OFFSET_BIN = 4      # 回転速度の小さなズレを許す（約0.1秒単位でそろえる）
+MATCH_MIN = 25      # この数以上そろって一致したら「同じ面」
+MATCH_STRONG = 60   # これ以上なら学習済みの部分なので追加登録しない
+
+
+def log(*a):
+    print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- 設定
+def load_config():
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({
+        "audio": {"device": "plughw:3,0", "threshold_db": "-50",
+                  "start_seconds": "10", "silence_end_seconds": "15",
+                  "min_play_seconds": "60", "window_seconds": "15"},
+        "audd": {"token": "", "max_tries": "3", "retry_seconds": "45"},
+        "supabase": {"url": "", "key": "", "interval_seconds": "60"},
+        "storage": {"db": os.path.join(HERE, "counter.db")},
+    })
+    cfg.read(os.path.join(HERE, "config.ini"), encoding="utf-8")
+    return cfg
+
+
+# ---------------------------------------------------------------- 指紋
+def _maxfilter(a, size, axis):
+    pad = size // 2
+    p = np.pad(a, [(pad, pad) if i == axis else (0, 0) for i in range(a.ndim)],
+               mode="constant", constant_values=-np.inf)
+    w = np.lib.stride_tricks.sliding_window_view(p, size, axis=axis)
+    return w.max(axis=-1)
+
+
+def fingerprint(samples):
+    """int16 or float の音 → [(hash, frame)]"""
+    x = samples.astype(np.float32)
+    if len(x) < N_FFT * 4:
+        return []
+    x = x - x.mean()
+    win = np.hanning(N_FFT).astype(np.float32)
+    n = 1 + (len(x) - N_FFT) // HOP
+    frames = np.lib.stride_tricks.as_strided(
+        x, shape=(n, N_FFT), strides=(x.strides[0] * HOP, x.strides[0]))
+    spec = np.abs(np.fft.rfft(frames * win, axis=1))[:, 1:N_FFT // 2 + 1]  # (t, f) 512ビン
+    S = np.log(spec + 1e-6)
+    S = S - np.median(S, axis=0, keepdims=True)          # 機材の音色の差をならす
+    mx = _maxfilter(_maxfilter(S, PEAK_F, 1), PEAK_T, 0)
+    cand = (S == mx) & (S > 1.0)
+    cand[:, :4] = False                                   # 超低音（ゴロ）を無視
+    t_idx, f_idx = np.nonzero(cand)
+    if len(t_idx) == 0:
+        return []
+    vals = S[t_idx, f_idx]
+    keep = int(PEAKS_PER_SEC * n * HOP / SR) + 1
+    if len(vals) > keep:
+        sel = np.argpartition(-vals, keep)[:keep]
+        t_idx, f_idx = t_idx[sel], f_idx[sel]
+    order = np.lexsort((f_idx, t_idx))
+    t_idx, f_idx = t_idx[order], f_idx[order]
+    out = []
+    L = len(t_idx)
+    for i in range(L):
+        t1, f1 = int(t_idx[i]), int(f_idx[i])
+        c = 0
+        j = i + 1
+        while j < L and c < FANOUT:
+            dt = int(t_idx[j]) - t1
+            if dt >= DT_MAX:
+                break
+            if dt > 0:
+                out.append(((f1 << 15) | (int(f_idx[j]) << 6) | dt, t1))
+                c += 1
+            j += 1
+    return out
+
+
+# ---------------------------------------------------------------- DB
+class DB:
+    def __init__(self, path):
+        self.c = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
+        self.c.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS records(
+          id TEXT PRIMARY KEY, title TEXT, artist TEXT, source TEXT,
+          created_at TEXT, synced INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS sides(
+          num INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, record_id TEXT,
+          label TEXT, created_at TEXT, synced INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS plays(
+          id TEXT PRIMARY KEY, side_id TEXT, started_at TEXT, ended_at TEXT,
+          seconds INTEGER, track TEXT, synced INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS fp(hash INTEGER, side INTEGER, t INTEGER);
+        CREATE INDEX IF NOT EXISTS fp_hash ON fp(hash);
+        """)
+
+    def match(self, hashes):
+        """→ (side_num, score) 一番よく一致した面"""
+        if not hashes:
+            return None, 0
+        with self.lock:
+            cur = self.c.cursor()
+            cur.execute("CREATE TEMP TABLE IF NOT EXISTS q(hash INTEGER, t INTEGER)")
+            cur.execute("DELETE FROM q")
+            cur.executemany("INSERT INTO q VALUES(?,?)", hashes)
+            row = cur.execute("""
+              SELECT fp.side, (fp.t - q.t + 1000000) / ? AS d, COUNT(*) AS n
+              FROM q JOIN fp ON fp.hash = q.hash
+              GROUP BY fp.side, d ORDER BY n DESC LIMIT 1""", (OFFSET_BIN,)).fetchone()
+        return (row[0], row[2]) if row else (None, 0)
+
+    def add_fp(self, side_num, hashes, t0):
+        with self.lock:
+            self.c.executemany("INSERT INTO fp VALUES(?,?,?)",
+                               [(h, side_num, t + t0) for h, t in hashes])
+            self.c.commit()
+
+    def side(self, num):
+        with self.lock:
+            return self.c.execute(
+                "SELECT s.num, s.id, s.label, r.id, r.title, r.artist FROM sides s "
+                "JOIN records r ON r.id = s.record_id WHERE s.num=?", (num,)).fetchone()
+
+    def find_record(self, title, artist):
+        with self.lock:
+            return self.c.execute(
+                "SELECT id FROM records WHERE lower(title)=lower(?) AND lower(artist)=lower(?)",
+                (title, artist)).fetchone()
+
+    def create_record(self, title, artist, source):
+        rid = str(uuid.uuid4())
+        with self.lock:
+            self.c.execute("INSERT INTO records(id,title,artist,source,created_at) VALUES(?,?,?,?,?)",
+                           (rid, title, artist, source, now_iso()))
+            self.c.commit()
+        return rid
+
+    def sides_of(self, record_id):
+        with self.lock:
+            return self.c.execute(
+                "SELECT s.num, s.label, (SELECT MAX(started_at) FROM plays p WHERE p.side_id=s.id) "
+                "FROM sides s WHERE record_id=? ORDER BY label", (record_id,)).fetchall()
+
+    def create_side(self, record_id, label):
+        sid = str(uuid.uuid4())
+        with self.lock:
+            cur = self.c.execute("INSERT INTO sides(id,record_id,label,created_at) VALUES(?,?,?,?)",
+                                 (sid, record_id, label, now_iso()))
+            self.c.commit()
+            return cur.lastrowid
+
+    def add_play(self, side_num, started, ended, seconds, track):
+        with self.lock:
+            sid = self.c.execute("SELECT id FROM sides WHERE num=?", (side_num,)).fetchone()[0]
+            self.c.execute("INSERT INTO plays(id,side_id,started_at,ended_at,seconds,track) "
+                           "VALUES(?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), sid, started, ended, seconds, track))
+            self.c.commit()
+            return self.c.execute("SELECT COUNT(*) FROM plays WHERE side_id=?", (sid,)).fetchone()[0]
+
+    def rows(self, sql, args=()):
+        with self.lock:
+            return self.c.execute(sql, args).fetchall()
+
+    def mark_synced(self, table, ids):
+        with self.lock:
+            self.c.executemany(f"UPDATE {table} SET synced=1 WHERE id=?", [(i,) for i in ids])
+            self.c.commit()
+
+
+# ---------------------------------------------------------------- 外部判定 (AudD)
+def to_wav(samples):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(samples.astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
+def audd_recognize(token, samples):
+    """→ dict(title, artist, album, track_number, total_tracks) か None"""
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in (("api_token", token), ("return", "spotify")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                 f'Content-Type: audio/wav\r\n\r\n'.encode() + to_wav(samples) + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request("https://api.audd.io/", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.load(r)
+    except Exception as e:
+        log("AudD に接続できません:", e)
+        return None
+    if data.get("status") != "success":
+        log("AudD エラー:", data.get("error"))
+        return None
+    res = data.get("result")
+    if not res:
+        return None
+    sp = res.get("spotify") or {}
+    album = (sp.get("album") or {})
+    return {"title": res.get("title") or "", "artist": res.get("artist") or "",
+            "album": res.get("album") or album.get("name") or res.get("title") or "",
+            "track_number": sp.get("track_number"), "total_tracks": album.get("total_tracks")}
+
+
+# ---------------------------------------------------------------- クラウド同期 (Supabase)
+def supabase_post(url, key, table, rows):
+    headers = {"apikey": key, "Content-Type": "application/json",
+               "Prefer": "resolution=ignore-duplicates,return=minimal"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(f"{url.rstrip('/')}/rest/v1/{table}?on_conflict=id",
+                                 data=json.dumps(rows).encode(), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        r.read()
+
+
+def sync_once(db, cfg):
+    url, key = cfg["supabase"]["url"].strip(), cfg["supabase"]["key"].strip()
+    if not url or not key:
+        return False
+    try:
+        recs = db.rows("SELECT id,title,artist,source,created_at FROM records WHERE synced=0")
+        if recs:
+            supabase_post(url, key, "records", [dict(zip(
+                ("id", "title", "artist", "source", "created_at"), r)) for r in recs])
+            db.mark_synced("records", [r[0] for r in recs])
+        sides = db.rows("SELECT id,record_id,label,created_at FROM sides WHERE synced=0")
+        if sides:
+            supabase_post(url, key, "sides", [dict(zip(
+                ("id", "record_id", "label", "created_at"), r)) for r in sides])
+            db.mark_synced("sides", [r[0] for r in sides])
+        plays = db.rows("SELECT id,side_id,started_at,ended_at,seconds,track FROM plays WHERE synced=0")
+        if plays:
+            supabase_post(url, key, "plays", [dict(zip(
+                ("id", "side_id", "started_at", "ended_at", "seconds", "track"), r)) for r in plays])
+            db.mark_synced("plays", [r[0] for r in plays])
+        if recs or sides or plays:
+            log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
+        return True
+    except urllib.error.HTTPError as e:
+        log("同期エラー:", e.code, e.read()[:300].decode(errors="replace"))
+    except Exception as e:
+        log("同期できません（あとで再試行）:", e)
+    return False
+
+
+def sync_loop(db, cfg):
+    interval = cfg.getint("supabase", "interval_seconds")
+    while True:
+        sync_once(db, cfg)
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------- 録音
+def recorder(device, out_q):
+    """arecord で 1秒ずつ読み、キューに入れる（止まったら再起動）"""
+    cmd = ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(SR), "-c", "1", "-t", "raw"]
+    while True:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        while True:
+            b = p.stdout.read(SR * 2)
+            if not b or len(b) < SR * 2:
+                break
+            out_q.put(np.frombuffer(b, dtype=np.int16))
+        p.kill()
+        log("録音機器が見つかりません。5秒後に再試行します:", device)
+        time.sleep(5)
+
+
+def level_db(block):
+    rms = np.sqrt(np.mean(block.astype(np.float32) ** 2)) + 1e-9
+    return 20 * np.log10(rms / 32768.0)
+
+
+# ---------------------------------------------------------------- 本体
+class Session:
+    def __init__(self, started):
+        self.started = started
+        self.audio = []          # 1秒ブロック
+        self.analyzed = 0        # 解析済みの秒数
+        self.side = None         # sides.num
+        self.track = ""
+        self.pending = []        # 面が決まる前の指紋 (hashes, t0)
+        self.api_tries = 0
+        self.api_last = -1e9
+
+
+class Counter:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        a = cfg["audio"]
+        self.thr = a.getfloat("threshold_db")
+        self.start_s = a.getint("start_seconds")
+        self.silence_s = a.getint("silence_end_seconds")
+        self.min_play = a.getint("min_play_seconds")
+        self.win = a.getint("window_seconds")
+        self.token = cfg["audd"]["token"].strip()
+        self.max_tries = cfg.getint("audd", "max_tries")
+        self.retry_s = cfg.getint("audd", "retry_seconds")
+        self.db = DB(cfg["storage"]["db"])
+        self.sess = None
+        self.recent = []
+        self.loud_run = 0
+        self.silent_run = 0
+
+    # 1秒ごとに呼ばれる
+    def feed(self, block):
+        loud = level_db(block) > self.thr
+        if self.sess is None:
+            self.recent = (self.recent + [block])[-self.start_s:]
+            self.loud_run = self.loud_run + 1 if loud else 0
+            if self.loud_run >= self.start_s:
+                self.sess = Session(now_iso())
+                self.sess.audio = list(self.recent)
+                self.silent_run = 0
+                log("♪ 再生を検出しました")
+            return
+        s = self.sess
+        s.audio.append(block)
+        self.silent_run = 0 if loud else self.silent_run + 1
+        if self.silent_run >= self.silence_s:
+            self.end_session()
+            return
+        if len(s.audio) - s.analyzed >= self.win:
+            self.analyze()
+
+    def analyze(self):
+        s = self.sess
+        t0_sec = s.analyzed
+        chunk = np.concatenate(s.audio[t0_sec:t0_sec + self.win])
+        s.analyzed += self.win
+        hashes = fingerprint(chunk)
+        t0 = int(t0_sec * SR / HOP)
+        side, score = self.db.match(hashes)
+        if s.side is None:
+            if side is not None and score >= MATCH_MIN:
+                self.set_side(side, f"指紋で一致（{score}点）")
+                if score < MATCH_STRONG:
+                    self.db.add_fp(side, hashes, t0)
+                self.flush_pending()
+                return
+            s.pending.append((hashes, t0))
+            elapsed = len(s.audio)
+            if self.token and s.api_tries < self.max_tries and elapsed - s.api_last >= self.retry_s:
+                s.api_tries += 1
+                s.api_last = elapsed
+                log(f"Pi内に一致なし → AudD に問い合わせ（{s.api_tries}回目）")
+                res = audd_recognize(self.token, chunk[-SR * 12:])
+                if res:
+                    self.side_from_api(res)
+        else:
+            if side == s.side and score >= MATCH_STRONG:
+                return                                    # 学習済みの部分
+            self.db.add_fp(s.side, hashes, t0)            # まだ知らない部分を覚える
+
+    def set_side(self, num, why):
+        self.sess.side = num
+        _, _, label, _, title, artist = self.db.side(num)
+        log(f"判定: {artist} / {title}  {label}面  ({why})")
+
+    def flush_pending(self, s=None):
+        s = s or self.sess
+        for hashes, t0 in s.pending:
+            self.db.add_fp(s.side, hashes, t0)
+        s.pending = []
+
+    def side_from_api(self, res):
+        title, artist = res["album"], res["artist"]
+        self.sess.track = res["title"]
+        guess = None
+        tn, tt = res.get("track_number"), res.get("total_tracks")
+        if tn and tt and tt >= 2:
+            guess = "B" if tn > (tt + 1) // 2 else "A"
+        row = self.db.find_record(title, artist)
+        if row is None:
+            rid = self.db.create_record(title, artist, "audd")
+            num = self.db.create_side(rid, guess or "A")
+        else:
+            rid = row[0]
+            sides = self.db.sides_of(rid)
+            labels = {lab: n for n, lab, _ in sides}
+            if guess and guess in labels:
+                num = labels[guess]
+            elif guess:
+                num = self.db.create_side(rid, guess)
+            elif len(sides) == 1:
+                num = self.db.create_side(rid, "B" if sides[0][1] == "A" else "A")
+            else:
+                # 面が分からないときは、しばらく聴いていない方
+                num = sorted(sides, key=lambda x: x[2] or "")[0][0]
+        self.set_side(num, f"AudD: {res['title']}")
+        self.flush_pending()
+
+    def end_session(self):
+        s = self.sess
+        self.sess = None
+        self.loud_run = 0
+        self.recent = []
+        played = len(s.audio) - self.silence_s
+        if played < self.min_play:
+            log(f"■ {played}秒で止まったのでカウントしません")
+            return
+        if s.side is None:
+            title = "未登録 " + datetime.now().strftime("%Y-%m-%d %H:%M")
+            rid = self.db.create_record(title, "", "unknown")
+            s.side = self.db.create_side(rid, "A")
+            log("判定できませんでした → 未登録レコードとして記録（アプリで名前を付けてください）")
+            self.flush_pending(s)
+        n = self.db.add_play(s.side, s.started, now_iso(), played, s.track)
+        _, _, label, _, title, artist = self.db.side(s.side)
+        log(f"■ +1  {artist} / {title}  {label}面 → {n}回目（{played // 60}分{played % 60}秒）")
+
+    def run(self):
+        dev = self.cfg["audio"]["device"]
+        q = queue.Queue(maxsize=600)
+        threading.Thread(target=recorder, args=(dev, q), daemon=True).start()
+        if self.cfg["supabase"]["url"].strip():
+            threading.Thread(target=sync_loop, args=(self.db, self.cfg), daemon=True).start()
+        log(f"待機中（機器 {dev}、しきい値 {self.thr} dB、AudD {'あり' if self.token else 'なし'}）")
+        while True:
+            self.feed(q.get())
+
+
+# ---------------------------------------------------------------- コマンド
+def cmd_level(cfg):
+    dev = cfg["audio"]["device"]
+    thr = cfg["audio"].getfloat("threshold_db")
+    q = queue.Queue()
+    threading.Thread(target=recorder, args=(dev, q), daemon=True).start()
+    print(f"音の大きさ（Ctrl+C で終了）。今のしきい値 {thr} dB より大きいと「♪」")
+    try:
+        while True:
+            d = level_db(q.get())
+            bar = "#" * max(0, int((d + 90) / 2))
+            print(f"{d:6.1f} dB {'♪' if d > thr else ' '} {bar}", flush=True)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_status(cfg):
+    db = DB(cfg["storage"]["db"])
+    rows = db.rows("""
+      SELECT r.artist, r.title, s.label, COUNT(p.id), MAX(p.started_at)
+      FROM sides s JOIN records r ON r.id=s.record_id LEFT JOIN plays p ON p.side_id=s.id
+      GROUP BY s.id ORDER BY r.title, s.label""")
+    if not rows:
+        print("まだ記録がありません")
+    for artist, title, label, n, last in rows:
+        print(f"{n:4d}回  {label}面  {artist} / {title}   最後: {(last or '-')[:16]}")
+    nfp = db.rows("SELECT COUNT(*) FROM fp")[0][0]
+    size = os.path.getsize(cfg["storage"]["db"]) / 1e6
+    print(f"\n指紋 {nfp} 個 / データベース {size:.1f} MB")
+
+
+def main():
+    cfg = load_config()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "level":
+        cmd_level(cfg)
+    elif cmd == "status":
+        cmd_status(cfg)
+    elif cmd == "sync":
+        db = DB(cfg["storage"]["db"])
+        print("同期しました" if sync_once(db, cfg) else "同期できませんでした（config.ini の supabase を確認）")
+    elif cmd == "run":
+        Counter(cfg).run()
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

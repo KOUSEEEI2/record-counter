@@ -1,0 +1,15 @@
+[Unit]
+Description=Record play counter
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=kouseeei
+WorkingDirectory=/home/kouseeei/record-counter
+ExecStart=/usr/bin/python3 /home/kouseeei/record-counter/counter.py run
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

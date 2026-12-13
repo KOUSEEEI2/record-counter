@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>レコード再生カウンター</title>
+<meta name="description" content="Raspberry Pi が自動で数えたアナログレコードの再生回数を、A面・B面ごとに見るページ。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@400;700;900&family=DM+Sans:opsz,wght@9..40,500;9..40,800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: 静かで愛着のある、レコード棚の手帳
+   IDEA: ターンテーブルと盤面。聴くほど溝が一本ずつ光る「すり減り」
+   PICTURE: 大きく回るレコード盤（ラベル色＝各レコード）と巨大な回数
+   COLOUR and TYPE: 盤の黒＋紙の白、ラベル赤を鋭いアクセントに。Zen Kaku Gothic New + DM Sans（数字）
+   LAYOUT: 上にプレーヤー帯（盤｜回数とボタン）、下に棚リストと統計 */
+:root{color-scheme:light dark;--bg:light-dark(#f6f5f1,#111113);--ink:light-dark(#151517,#efeee9);--mut:light-dark(#66656b,#a19fa8);--line:light-dark(#dcdad3,#2b2a30);--card:light-dark(#ffffff,#1a1a1e);--deck:light-dark(#1b1b1f,#0a0a0b);--acc:#e2402c;--accInk:#fff}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Zen Kaku Gothic New",system-ui,sans-serif;overflow-x:clip}
+.num{font-family:"DM Sans","Zen Kaku Gothic New",sans-serif;font-variant-numeric:tabular-nums}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{padding-bottom:0}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.05;margin:0;text-wrap:balance;font-weight:900}
+.sub{color:var(--mut);margin:.4em 0 0}
+.deck{background:var(--deck);color:#efeee9;border-radius:20px;margin-top:20px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(16px,3vw,40px);padding:clamp(18px,3vw,36px);align-items:center}
+.platter{position:relative;aspect-ratio:1;max-width:440px;width:100%;margin:0 auto}
+.platter svg{width:100%;height:100%;display:block}
+#disc{transform-origin:50% 50%}
+#disc.spin{animation:spin 1.8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){#disc.spin{animation:none}}
+.now small{color:#a19fa8;display:block}
+.now h2{font-size:clamp(22px,2.6vw,30px);line-height:1.15;margin:.1em 0 0}
+.now .art{color:#c9c7cf}
+.big{font-size:clamp(72px,11vw,132px);font-weight:800;line-height:1;margin:.15em 0 0;letter-spacing:-.02em}
+.big span{font-size:.22em;font-weight:500;letter-spacing:0;margin-left:.2em;color:#c9c7cf}
+.sides{color:#c9c7cf;margin:.3em 0 1em}
+.btns{display:flex;flex-wrap:wrap;gap:10px}
+button,input,select{font:inherit;font-size:16px}
+button{min-height:44px;border-radius:999px;border:1px solid transparent;padding:0 18px;cursor:pointer;font-weight:700}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.play{background:var(--acc);color:var(--accInk)}
+.play:hover{filter:brightness(1.08)}
+.ghost{background:transparent;border-color:#45434b;color:#efeee9}
+button:disabled{opacity:.45;cursor:default}
+.note{font-size:13px;color:#a19fa8;margin-top:12px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:20px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.stat b{display:block;font-size:30px;line-height:1.1}
+.stat span{color:var(--mut);font-size:13px}
+.stat em{font-style:normal;font-size:16px;display:block;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin:28px 0 12px}
+.tools h3{margin:0;font-size:20px}
+.tools .r{display:flex;gap:8px;flex-wrap:wrap}
+input,select{min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:0 12px}
+.add{background:var(--ink);color:var(--bg)}
+.list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.row{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;cursor:pointer}
+.row.sel{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.row svg{width:56px;height:56px}
+.row .t{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .a{color:var(--mut);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meter{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--acc);border-radius:3px}
+.row .c{text-align:right;white-space:nowrap}
+.row .c b{font-size:24px;display:block;line-height:1}
+.row .c span{font-size:13px;color:var(--mut)}
+.demo{font-size:13px;color:var(--mut);margin:0 0 10px}
+.empty{color:var(--mut);padding:20px;text-align:center;border:1px dashed var(--line);border-radius:14px}
+.log{margin-top:28px}
+.log ol{list-style:none;padding:0;margin:0;columns:2;column-gap:28px}
+.log li{break-inside:avoid;display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line);font-size:15px}
+.log li time{color:var(--mut);white-space:nowrap;flex:none}
+dialog{border:0;border-radius:18px;padding:22px;background:var(--card);color:var(--ink);width:min(440px,92vw)}
+dialog::backdrop{background:#0008}
+dialog h3{margin:0 0 12px}
+dialog label{display:block;font-size:14px;color:var(--mut);margin-top:10px}
+dialog input{width:100%}
+.hues{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.hues button{width:36px;min-height:36px;height:36px;padding:0;border:2px solid transparent}
+.hues button[aria-pressed=true]{border-color:var(--ink)}
+.dact{display:flex;gap:8px;justify-content:space-between;margin-top:18px;flex-wrap:wrap}
+.dact .danger{background:transparent;color:var(--acc);border-color:var(--acc)}
+.dact .cancel{background:transparent;border-color:var(--line);color:var(--ink)}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 8px 8px 18px;border-radius:999px;display:flex;gap:12px;align-items:center;box-shadow:0 6px 24px #0004;max-width:92vw}
+.toast[hidden]{display:none}
+#qr svg{width:100%;height:auto;display:block}
+.toast button{background:var(--acc);color:#fff;min-height:36px}
+@media(max-width:720px){.deck{grid-template-columns:minmax(0,1fr)}.platter{max-width:300px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.log ol{columns:1}}
+
+.sideRow{display:flex;gap:10px;flex-wrap:wrap;margin:.3em 0 1em}
+.sidePill{background:#26252a;border-radius:12px;padding:8px 14px;min-width:96px}
+.sidePill b{display:block;font-size:30px;line-height:1.05}
+.sidePill span{font-size:13px;color:#a19fa8}
+.badge{display:inline-block;font-size:12px;font-weight:700;background:var(--acc);color:#fff;border-radius:999px;padding:1px 8px;margin-left:6px;vertical-align:middle}
+.row .ab{font-size:13px;color:var(--mut)}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>針を落とした回数</h1>
+<p class="sub">Raspberry Pi が音を聴いて、A面・B面ごとに自動で数えています。</p>
+</div></header>
+
+<main class="band" style="padding-top:0"><div class="wrap">
+<section class="deck" aria-label="プレーヤー">
+  <div class="platter"><svg id="big" viewBox="0 0 200 200" role="img" aria-label="選択中のレコード"></svg></div>
+  <div class="now">
+    <small id="nowLbl">選択中のレコード</small>
+    <h2 id="nowT">—</h2>
+    <div class="art" id="nowA"></div>
+    <div class="big num" id="nowN">0<span>回</span></div>
+    <div class="sideRow num" id="nowS"></div>
+    <div class="btns">
+      <button class="play" id="editBtn">名前を付ける・直す</button>
+      <button class="ghost" id="reload">更新</button>
+    </div>
+    <div class="note" id="mode">読み込み中…</div>
+  </div>
+</section>
+
+<section class="stats" aria-label="統計">
+  <div class="stat"><span>総再生回数（面）</span><b class="num" id="sTot">0</b></div>
+  <div class="stat"><span>今月</span><b class="num" id="sMon">0</b></div>
+  <div class="stat"><span>レコード枚数</span><b class="num" id="sCnt">0</b></div>
+  <div class="stat"><span>いちばん聴いた盤</span><em id="sTop">—</em></div>
+</section>
+
+<div class="tools">
+  <h3>棚</h3>
+  <div class="r">
+    <input id="q" type="search" placeholder="検索" aria-label="レコードを検索">
+    <select id="sort" aria-label="並び順">
+      <option value="last">最近聴いた順</option>
+      <option value="n">再生回数順</option>
+      <option value="title">タイトル順</option>
+      <option value="unk">未登録を先に</option>
+    </select>
+  </div>
+</div>
+<ul class="list" id="list"></ul>
+
+<section class="log">
+  <h3>最近の再生</h3>
+  <ol id="log"></ol>
+</section>
+</div></main>
+
+<dialog id="dlg">
+  <form id="form" method="dialog">
+    <h3>レコードの名前</h3>
+    <label for="fT">タイトル</label><input id="fT" required maxlength="120">
+    <label for="fA">アーティスト</label><input id="fA" maxlength="120">
+    <label>面の名前</label><div id="fS"></div>
+    <p class="note" style="color:var(--mut)">A面とB面が逆に数えられていたら、ここで入れ替えられます。</p>
+    <div class="dact">
+      <span class="note" id="dErr" style="color:var(--acc)"></span>
+      <span style="display:flex;gap:8px;margin-left:auto">
+        <button type="button" class="cancel" id="cancel">キャンセル</button>
+        <button type="submit" class="play">保存</button>
+      </span>
+    </div>
+  </form>
+</dialog>
+
+<script>
+{
+// Supabase の URL と publishable キー（公開してよいキー）
+const SUPA_URL='https://bctdblspnmpwbyqazlzl.supabase.co';
+const SUPA_KEY='sb_publishable_Hgs_xso4fn-HUdsApkrUUA_2BEKcaNJ';
+
+const HUES=['#e2402c','#f0b429','#2f7de1','#1f9d6b','#8e4fd6','#f2f0e9','#d9468f','#14b8c4'];
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const DAY=864e5;
+let recs=[],sel=null,editing=null;
+const hueOf=id=>{let h=0;for(const c of String(id))h=(h*31+c.charCodeAt(0))>>>0;return HUES[h%HUES.length]};
+const isUnk=r=>r.source==='unknown'&&/^未登録/.test(r.title||'');
+
+async function api(path,opt={}){
+  const res=await fetch(SUPA_URL.replace(/\/$/,'')+'/rest/v1/'+path,{...opt,headers:{apikey:SUPA_KEY,'Content-Type':'application/json',...(opt.headers||{})}});
+  if(!res.ok)throw new Error(res.status+' '+(await res.text()).slice(0,200));
+  return res.status===204?null:res.json();
+}
+async function load(){
+  if(SUPA_URL.includes('HERE')){$('mode').textContent='まだ Supabase の設定が入っていません。';render();return}
+  $('mode').textContent='読み込み中…';
+  try{
+    const [R,S,P]=await Promise.all([api('records?select=*'),api('sides?select=*'),api('plays?select=id,side_id,started_at,seconds,track&order=started_at.desc&limit=5000')]);
+    const bySide={};S.forEach(s=>bySide[s.id]=s);
+    recs=R.map(r=>({...r,hue:hueOf(r.id),sides:S.filter(s=>s.record_id===r.id).sort((a,b)=>(a.label||'').localeCompare(b.label||'')),log:[]}));
+    const byRec={};recs.forEach(r=>byRec[r.id]=r);
+    P.forEach(p=>{const s=bySide[p.side_id];const r=s&&byRec[s.record_id];if(r)r.log.push({t:Date.parse(p.started_at),s:s.label,side:s.id,track:p.track,sec:p.seconds})});
+    recs.forEach(r=>{r.n=r.log.length;r.last=r.log[0]?.t||0;r.sides.forEach(s=>s.n=r.log.filter(l=>l.side===s.id).length)});
+    if(!recs.find(r=>r.id===sel))sel=[...recs].sort((a,b)=>b.last-a.last)[0]?.id;
+    $('mode').textContent='最終更新 '+fmtD(Date.now())+'（Pi は1分ごとに送ってきます）';
+  }catch(e){$('mode').textContent='読み込めませんでした: '+e.message}
+  render();
+}
+
+function disc(r,big){
+  const n=r?r.n:0,rings=big?36:14,lit=Math.min(n,rings),hc=r?r.hue:'#555';
+  let g='';
+  for(let i=0;i<rings;i++){const rad=big?(94-i*1.55):(27-i*1.1);const on=i<lit;g+=`<circle cx="${big?100:30}" cy="${big?100:30}" r="${rad}" fill="none" stroke="${on?'#8a8893':'#26252a'}" stroke-width="${big?.6:.5}" opacity="${on?.9:.8}"/>`}
+  const c=big?100:30,R=big?98:29,L=big?32:10,gid='g'+(big?'b':'s')+(r?esc(r.id):'');
+  const light=hc==='#f2f0e9'||hc==='#f0b429'||hc==='#14b8c4';
+  return `<defs><radialGradient id="${gid}" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#3a3940"/><stop offset=".55" stop-color="#151518"/><stop offset="1" stop-color="#0b0b0d"/></radialGradient></defs>
+  <g><circle cx="${c}" cy="${c}" r="${R}" fill="url(#${gid})"/>${g}
+  <path d="M${c-R*.7} ${c-R*.55} A${R} ${R} 0 0 1 ${c+R*.2} ${c-R*.92}" stroke="#ffffff" stroke-opacity=".12" stroke-width="${big?8:3}" fill="none"/>
+  <circle cx="${c}" cy="${c}" r="${L}" fill="${hc}"/>
+  ${big&&r?`<text x="${c}" y="${c-8}" text-anchor="middle" font-size="7" font-weight="700" fill="${light?'#151517':'#fff'}" font-family="Zen Kaku Gothic New,sans-serif">${esc((r.title||'').slice(0,16))}</text><text x="${c}" y="${c+16}" text-anchor="middle" font-size="5" fill="${light?'#151517':'#fff'}" opacity=".8">${esc((r.artist||'').slice(0,22))}</text>`:''}
+  <circle cx="${c}" cy="${c}" r="${big?2.6:1}" fill="#0b0b0d"/></g>
+  ${big?'<g stroke="#c9c7cf" stroke-linecap="round"><line x1="186" y1="14" x2="160" y2="112" stroke-width="3"/><line x1="160" y1="112" x2="150" y2="124" stroke-width="5"/></g><circle cx="186" cy="14" r="7" fill="#45434b"/>':''}`;
+}
+const fmtD=t=>{const d=new Date(t);return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`};
+const ago=t=>{if(!t)return 'まだ聴いていない';const d=Math.floor((Date.now()-t)/DAY);return d<1?'今日':d<2?'昨日':d<31?d+'日前':Math.floor(d/30)+'か月前'};
+
+function render(){
+  const r=recs.find(x=>x.id===sel);
+  $('big').innerHTML=disc(r,true);
+  $('nowT').textContent=r?(r.title||'（名前なし）'):'まだ記録がありません';
+  $('nowA').textContent=r?(r.artist||''):'';
+  $('nowLbl').textContent=r&&isUnk(r)?'未登録のレコードです。名前を付けてください':'選択中のレコード';
+  $('nowN').innerHTML=`${r?r.n:0}<span>回</span>`;
+  $('nowS').innerHTML=r?r.sides.map(s=>`<div class="sidePill"><span>${esc(s.label)}面</span><b>${s.n}</b></div>`).join('')+`<div class="sidePill" style="background:none"><span>最後に聴いた</span><b style="font-size:18px;margin-top:8px">${ago(r.last)}</b></div>`:'';
+  $('editBtn').disabled=!r;
+  const tot=recs.reduce((s,x)=>s+x.n,0),m0=new Date();m0.setDate(1);m0.setHours(0,0,0,0);
+  const mon=recs.reduce((s,x)=>s+x.log.filter(l=>l.t>=m0.getTime()).length,0);
+  $('sTot').textContent=tot;$('sMon').textContent=mon;$('sCnt').textContent=recs.length;
+  const top=[...recs].sort((a,b)=>b.n-a.n)[0];$('sTop').textContent=top&&top.n?`${top.title}（${top.n}回）`:'—';
+  const q=$('q').value.trim().toLowerCase(),so=$('sort').value,max=Math.max(1,...recs.map(x=>x.n));
+  const vis=recs.filter(x=>!q||((x.title||'')+' '+(x.artist||'')).toLowerCase().includes(q)).sort((a,b)=>so==='n'?b.n-a.n:so==='title'?(a.title||'').localeCompare(b.title||'','ja'):so==='unk'?(isUnk(b)-isUnk(a))||(b.last-a.last):(b.last-a.last));
+  $('list').innerHTML=vis.length?vis.map(x=>`<li class="row${x.id===sel?' sel':''}" data-id="${esc(x.id)}" tabindex="0" role="button" aria-pressed="${x.id===sel}">
+    <svg viewBox="0 0 60 60" aria-hidden="true">${disc(x,false)}</svg>
+    <div><div class="t">${esc(x.title||'（名前なし）')}${isUnk(x)?'<span class="badge">未登録</span>':''}</div><div class="a">${esc(x.artist||'—')} · ${ago(x.last)}</div><div class="ab num">${x.sides.map(s=>esc(s.label)+'面 '+s.n).join(' · ')}</div><div class="meter"><i style="width:${x.n/max*100}%"></i></div></div>
+    <div class="c num"><b>${x.n}</b><span>回</span></div></li>`).join(''):`<li class="empty">${q?'見つかりません':'まだレコードがありません'}</li>`;
+  const logs=recs.flatMap(x=>x.log.map(l=>({...l,title:x.title}))).sort((a,b)=>b.t-a.t).slice(0,16);
+  $('log').innerHTML=logs.length?logs.map(l=>`<li><time class="num">${fmtD(l.t)}</time><span>${esc(l.title)} <span style="color:var(--mut)">${esc(l.s)}面${l.track?' · '+esc(l.track):''}</span></span></li>`).join(''):'<li>まだ記録がありません</li>';
+}
+
+const pick=e=>{const li=e.target.closest('.row');if(!li)return;sel=li.dataset.id;render();if(innerWidth<720)window.scrollTo({top:0,behavior:'smooth'})};
+$('list').onclick=pick;$('list').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(e)}};
+$('q').oninput=render;$('sort').onchange=render;$('reload').onclick=load;
+
+$('editBtn').onclick=()=>{const r=recs.find(x=>x.id===sel);if(!r)return;editing=r;
+  $('fT').value=isUnk(r)?'':(r.title||'');$('fA').value=r.artist||'';$('dErr').textContent='';
+  $('fS').innerHTML=r.sides.map(s=>`<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><span style="flex:1">${s.n}回の面</span><select data-sid="${esc(s.id)}"><option${s.label==='A'?' selected':''}>A</option><option${s.label==='B'?' selected':''}>B</option><option${s.label==='C'?' selected':''}>C</option><option${s.label==='D'?' selected':''}>D</option></select></div>`).join('');
+  $('dlg').showModal();$('fT').focus()};
+$('cancel').onclick=()=>$('dlg').close();
+$('form').onsubmit=async e=>{e.preventDefault();const r=editing;if(!r)return;
+  const title=$('fT').value.trim();if(!title)return;
+  try{
+    await api('records?id=eq.'+encodeURIComponent(r.id),{method:'PATCH',body:JSON.stringify({title,artist:$('fA').value.trim()}),headers:{Prefer:'return=minimal'}});
+    for(const el of $('fS').querySelectorAll('select')){const s=r.sides.find(x=>x.id===el.dataset.sid);if(s&&s.label!==el.value)await api('sides?id=eq.'+encodeURIComponent(s.id),{method:'PATCH',body:JSON.stringify({label:el.value}),headers:{Prefer:'return=minimal'}})}
+    $('dlg').close();load();
+  }catch(err){$('dErr').textContent='保存できませんでした: '+err.message}
+};
+load();
+setInterval(()=>{if(!document.hidden&&!$('dlg').open)load()},60000);
+}
+</script>
+</body>
+</html>
