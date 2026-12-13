@@ -56,7 +56,7 @@ def now_iso():
 def load_config():
     cfg = configparser.ConfigParser()
     cfg.read_dict({
-        "audio": {"device": "plughw:3,0", "threshold_db": "-50",
+        "audio": {"device": "auto", "threshold_db": "-50",
                   "start_seconds": "10", "silence_end_seconds": "15",
                   "min_play_seconds": "60", "window_seconds": "15"},
         "audd": {"token": "", "max_tries": "3", "retry_seconds": "45"},
@@ -353,18 +353,51 @@ def sync_loop(db, cfg):
 
 
 # ---------------------------------------------------------------- 録音
+def find_capture_device():
+    """arecord -l の最初の録音機器（Pi 4 本体には録音機器がないので USB の機器）"""
+    try:
+        out = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        # 例: "card 3: Speaker [USB Speaker], device 0: USB Audio [USB Audio]"  (日本語表示は「カード 3: ...」)
+        parts = line.split(":")
+        if len(parts) >= 2 and ("card " in parts[0] or "カード" in parts[0]):
+            card_id = parts[1].strip().split(" ")[0]
+            dev = line.split("device")[-1].split(":")[0].strip() if "device" in line else "0"
+            if not dev.isdigit():
+                dev = "0"
+            return f"plughw:CARD={card_id},DEV={dev}"
+    return None
+
+
 def recorder(device, out_q):
-    """arecord で 1秒ずつ読み、キューに入れる（止まったら再起動）"""
-    cmd = ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(SR), "-c", "1", "-t", "raw"]
+    """arecord で 1秒ずつ読み、キューに入れる（止まったら機器を探し直して再起動）"""
+    fails = 0
     while True:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        dev = device
+        if device == "auto" or fails >= 2:
+            dev = find_capture_device() or device
+        cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(SR), "-c", "1", "-t", "raw"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        got = False
         while True:
             b = p.stdout.read(SR * 2)
             if not b or len(b) < SR * 2:
                 break
+            if not got:
+                got = True
+                fails = 0
+                if dev != device:
+                    log("録音機器:", dev)
             out_q.put(np.frombuffer(b, dtype=np.int16))
         p.kill()
-        log("録音機器が見つかりません。5秒後に再試行します:", device)
+        err = (p.stderr.read() or b"").decode(errors="replace").strip().splitlines()
+        fails += 1
+        reason = err[-1] if err else ""
+        if "busy" in reason.lower():
+            reason += "（ほかのプログラムが録音中です。sudo systemctl stop record-counter で止めてから試してください）"
+        log(f"録音できません（{dev}）。5秒後に再試行します:", reason)
         time.sleep(5)
 
 
