@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>欲しいレコード</title>
+<meta name="description" content="欲しいレコードを登録して、通販・フリマの最安値を見るページ。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@400;700;900&family=DM+Sans:opsz,wght@9..40,500;9..40,800&display=swap" rel="stylesheet">
+<style>
+/* 棚ページと同じ手帳の見た目。値札の赤＝買い時 */
+:root{color-scheme:light dark;--bg:light-dark(#f6f5f1,#111113);--ink:light-dark(#151517,#efeee9);--mut:light-dark(#66656b,#a19fa8);--line:light-dark(#dcdad3,#2b2a30);--card:light-dark(#ffffff,#1a1a1e);--deck:light-dark(#1b1b1f,#0a0a0b);--acc:#e2402c;--ok:light-dark(#137a52,#3fcf8e)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Zen Kaku Gothic New",system-ui,sans-serif;overflow-x:clip}
+.num{font-family:"DM Sans","Zen Kaku Gothic New",sans-serif;font-variant-numeric:tabular-nums}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1100px;margin:0 auto}
+header.band{padding-bottom:0}
+nav{display:flex;gap:6px;margin-bottom:14px}
+nav a{color:var(--mut);text-decoration:none;padding:6px 12px;border-radius:999px;border:1px solid var(--line);font-size:14px}
+nav a[aria-current]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.05;margin:0;font-weight:900}
+.sub{color:var(--mut);margin:.4em 0 0}
+button,input,select,textarea{font:inherit;font-size:16px}
+button{min-height:44px;border-radius:999px;border:1px solid transparent;padding:0 18px;cursor:pointer;font-weight:700}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.play{background:var(--acc);color:#fff}
+.ghost{background:transparent;border-color:var(--line);color:var(--ink)}
+input,select{min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:0 12px;width:100%}
+label{display:block;font-size:13px;color:var(--mut);margin:0 0 2px}
+.note{font-size:13px;color:var(--mut)}
+.err{color:var(--acc)}
+.panel{background:var(--deck);color:#efeee9;border-radius:20px;padding:clamp(18px,3vw,30px);margin-top:20px}
+.panel input{background:#26252a;border-color:#3a3940;color:#efeee9}
+.panel label{color:#a19fa8}
+.grid{display:grid;grid-template-columns:1fr 1.3fr 160px auto;gap:12px;align-items:end}
+details{margin-top:12px}
+details summary{cursor:pointer;color:#c9c7cf;font-size:14px}
+.grid2{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:10px}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.stat b{display:block;font-size:30px;line-height:1.1}
+.stat span{color:var(--mut);font-size:13px}
+.tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin:28px 0 12px}
+.tools h3{margin:0;font-size:20px}
+.tools .r{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tools select,.tools input[type=search]{width:auto}
+.chk{display:flex;gap:6px;align-items:center;font-size:14px;color:var(--mut);margin:0}
+.chk input{width:18px;min-height:18px}
+.list{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 16px}
+.card.deal{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.card .t{font-weight:900;font-size:19px;line-height:1.25}
+.card .a{color:var(--mut)}
+.price{text-align:right}
+.price b{font-size:34px;line-height:1;display:block}
+.price span{font-size:13px;color:var(--mut)}
+.badge{display:inline-block;font-size:12px;font-weight:700;background:var(--acc);color:#fff;border-radius:999px;padding:1px 9px;margin-left:6px;vertical-align:middle}
+.src{grid-column:1/-1;display:grid;gap:4px;margin-top:6px}
+.src a,.src div{display:grid;grid-template-columns:120px 100px minmax(0,1fr);gap:10px;align-items:baseline;padding:6px 10px;border-radius:10px;background:light-dark(#f3f2ee,#222226);color:inherit;text-decoration:none;font-size:14px}
+.src a:hover{background:light-dark(#ebe9e3,#2a2a2f)}
+.src .p{font-weight:800;font-size:16px}
+.src .d{color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shops{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.shops a{font-size:13px;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:6px 12px;min-height:34px;display:inline-flex;align-items:center}
+.shops a:hover{border-color:var(--ink)}
+.shops a.mer{border-color:var(--acc);color:var(--acc);font-weight:700}
+.acts{grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;margin-top:6px}
+.acts button{min-height:36px;font-size:14px;padding:0 14px}
+.acts .del{background:transparent;border-color:transparent;color:var(--mut)}
+.acts .del.sure{color:var(--acc);border-color:var(--acc)}
+.empty{color:var(--mut);padding:24px;text-align:center;border:1px dashed var(--line);border-radius:14px}
+dialog{border:0;border-radius:18px;padding:22px;background:var(--card);color:var(--ink);width:min(460px,92vw)}
+dialog::backdrop{background:#0008}
+dialog label{margin-top:10px}
+.dact{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
+@media(max-width:760px){.grid,.grid2{grid-template-columns:1fr}.src a,.src div{grid-template-columns:auto 1fr}.src .d{grid-column:1/-1;white-space:normal}.card{grid-template-columns:1fr}.price{text-align:left}}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<nav><a href="./">棚（再生回数）</a><a href="./wish.html" aria-current="page">欲しいレコード</a></nav>
+<h1>欲しいレコード</h1>
+<p class="sub">登録しておくと、Pi が6時間ごとに通販の最安値を調べます。フリマはボタンで「安い順」に開きます。</p>
+</div></header>
+
+<section class="band" id="login" hidden style="padding-top:20px"><div class="wrap">
+  <form id="lform" class="stat" style="max-width:420px;padding:22px">
+    <h3 style="margin:0 0 6px">ログイン</h3>
+    <label for="lE">メールアドレス</label><input id="lE" type="email" autocomplete="username" required>
+    <label for="lP" style="margin-top:10px">パスワード</label><input id="lP" type="password" autocomplete="current-password" required>
+    <p class="note err" id="lErr" style="min-height:1em"></p>
+    <button class="play" type="submit">ログイン</button>
+  </form>
+</div></section>
+
+<main class="band" id="app" hidden style="padding-top:0"><div class="wrap">
+<form class="panel" id="add" autocomplete="off">
+  <div class="grid">
+    <div><label for="aA">アーティスト</label><input id="aA" maxlength="120" placeholder="Oasis"></div>
+    <div><label for="aT">タイトル</label><input id="aT" maxlength="160" required placeholder="(What's The Story) Morning Glory?"></div>
+    <div><label for="aM">この値段以下なら買い</label><input id="aM" type="number" min="0" step="100" inputmode="numeric" placeholder="例 5000"></div>
+    <button class="play" type="submit">登録</button>
+  </div>
+  <details><summary>くわしく（なくてもOK）</summary>
+    <div class="grid2">
+      <div><label for="aK">検索ワード（日本語名など）</label><input id="aK" maxlength="160" placeholder="オアシス モーニンググローリー"></div>
+      <div><label for="aD">Discogs のページURL（盤を決めたいとき）</label><input id="aD" maxlength="200" placeholder="https://www.discogs.com/master/..."></div>
+      <div><label for="aN">メモ</label><input id="aN" maxlength="200" placeholder="UK盤がほしい など"></div>
+    </div>
+  </details>
+  <p class="note err" id="aErr" style="margin:8px 0 0;min-height:1em"></p>
+</form>
+
+<section class="stats">
+  <div class="stat"><span>登録数</span><b class="num" id="sN">0</b></div>
+  <div class="stat"><span>買い時（目標以下）</span><b class="num" id="sDeal" style="color:var(--acc)">0</b></div>
+  <div class="stat"><span>最後に調べた</span><b class="num" id="sLast" style="font-size:20px;margin-top:6px">—</b></div>
+</section>
+
+<div class="tools">
+  <h3>リスト</h3>
+  <div class="r">
+    <label class="chk"><input type="checkbox" id="addRec" checked>フリマは「レコード」を付けて探す</label>
+    <input id="q" type="search" placeholder="絞り込み" aria-label="絞り込み">
+    <select id="sort" aria-label="並び順">
+      <option value="deal">買い時を先に</option>
+      <option value="new">登録が新しい順</option>
+      <option value="cheap">安い順</option>
+      <option value="name">アーティスト順</option>
+    </select>
+    <button class="ghost" id="reload">更新</button>
+    <button class="ghost" id="logout">ログアウト</button>
+  </div>
+</div>
+<ul class="list" id="list"></ul>
+<p class="note" id="mode"></p>
+<p class="note">値段は公式APIの Yahoo!ショッピング と Discogs（送料別・海外の出品を含む）。メルカリ・ヤフオク・ラクマ・Yahoo!フリマは公開APIがなく、自動で値段を取ると規約違反になるおそれがあるので、ボタンから最安順の検索結果を開きます。</p>
+</div></main>
+
+<dialog id="dlg">
+  <form id="form" method="dialog">
+    <h3 style="margin:0 0 6px">編集</h3>
+    <label for="eA">アーティスト</label><input id="eA" maxlength="120">
+    <label for="eT">タイトル</label><input id="eT" maxlength="160" required>
+    <label for="eM">この値段以下なら買い（円）</label><input id="eM" type="number" min="0" step="100">
+    <label for="eK">検索ワード</label><input id="eK" maxlength="160">
+    <label for="eD">Discogs のページURL</label><input id="eD" maxlength="200">
+    <label for="eN">メモ</label><input id="eN" maxlength="200">
+    <p class="note err" id="eErr"></p>
+    <div class="dact"><button type="button" class="ghost" id="cancel">キャンセル</button><button type="submit" class="play">保存</button></div>
+  </form>
+</dialog>
+
+<script>
+{
+const SUPA_URL='https://bctdblspnmpwbyqazlzl.supabase.co';
+const SUPA_KEY='sb_publishable_Hgs_xso4fn-HUdsApkrUUA_2BEKcaNJ';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const yen=n=>n==null?'—':'¥'+Number(n).toLocaleString('ja-JP');
+const SRC={yahoo:'Yahoo!通販',discogs:'Discogs'};
+
+// ログイン（棚ページと共通）
+const AK='recordCounter.auth';
+let auth=null;try{auth=JSON.parse(localStorage.getItem(AK)||'null')}catch(e){}
+const saveAuth=a=>{auth=a;try{a?localStorage.setItem(AK,JSON.stringify(a)):localStorage.removeItem(AK)}catch(e){}};
+const base=()=>SUPA_URL.replace(/\/$/,'');
+async function token(body,grant){
+  const res=await fetch(base()+'/auth/v1/token?grant_type='+grant,{method:'POST',headers:{apikey:SUPA_KEY,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await res.json().catch(()=>({}));
+  if(!res.ok)throw new Error(j.error_description||j.msg||j.message||('エラー '+res.status));
+  saveAuth({access:j.access_token,refresh:j.refresh_token,exp:Date.now()+(j.expires_in||3600)*1000});
+}
+async function fresh(){
+  if(!auth)throw new Error('login');
+  if(Date.now()>auth.exp-60000){try{await token({refresh_token:auth.refresh},'refresh_token')}catch(e){saveAuth(null);throw new Error('login')}}
+  return auth.access;
+}
+async function api(path,opt={}){
+  const t=await fresh();
+  const res=await fetch(base()+'/rest/v1/'+path,{...opt,headers:{apikey:SUPA_KEY,Authorization:'Bearer '+t,'Content-Type':'application/json',Prefer:'return=minimal',...(opt.headers||{})}});
+  if(res.status===401){saveAuth(null);throw new Error('login')}
+  if(!res.ok)throw new Error(res.status+' '+(await res.text()).slice(0,200));
+  return res.status===204||res.status===201?null:res.json();
+}
+function show(ok){$('login').hidden=ok;$('app').hidden=!ok}
+$('lform').onsubmit=async e=>{e.preventDefault();$('lErr').textContent='確認中…';
+  try{await token({email:$('lE').value.trim(),password:$('lP').value},'password');$('lP').value='';$('lErr').textContent='';load()}
+  catch(err){$('lErr').textContent=/invalid/i.test(err.message)?'メールアドレスかパスワードが違います':'ログインできませんでした: '+err.message}};
+$('logout').onclick=()=>{fetch(base()+'/auth/v1/logout',{method:'POST',headers:{apikey:SUPA_KEY,Authorization:'Bearer '+(auth?.access||'')}}).catch(()=>{});saveAuth(null);wishes=[];show(false)};
+
+let wishes=[],editing=null;
+const RK='recordWish.addRec';
+$('addRec').checked=localStorage.getItem(RK)!=='0';
+$('addRec').onchange=()=>{localStorage.setItem(RK,$('addRec').checked?'1':'0');render()};
+
+async function load(){
+  if(!auth){show(false);return}
+  show(true);$('mode').textContent='読み込み中…';
+  try{
+    const [W,P]=await Promise.all([api('wishes?select=*&order=created_at.desc'),api('wish_prices?select=*')]);
+    wishes=W.map(w=>{const ps=P.filter(p=>p.wish_id===w.id);const hits=ps.filter(p=>p.price!=null);
+      const best=hits.sort((a,b)=>a.price-b.price)[0]||null;
+      return {...w,ps,best,deal:!!(best&&w.max_price!=null&&best.price<=w.max_price)}});
+    $('mode').textContent='';
+  }catch(e){if(e.message==='login'){show(false);$('lErr').textContent='もう一度ログインしてください';return}
+    $('mode').textContent=/wishes/.test(e.message)?'まだ Supabase に欲しいもの用の表がありません（wishlist.sql を実行してください）':'読み込めませんでした: '+e.message}
+  render();
+}
+
+const ago=t=>{if(!t)return null;const m=Math.floor((Date.now()-Date.parse(t))/6e4);return m<1?'たった今':m<60?m+'分前':m<1440?Math.floor(m/60)+'時間前':Math.floor(m/1440)+'日前'};
+function q(w){return (w.keywords||`${w.artist||''} ${w.title||''}`).trim()}
+function shops(w){
+  const s=q(w),r=$('addRec').checked?s+' レコード':s,e=encodeURIComponent,er=e(r);
+  const dsc=w.ps.find(p=>p.source==='discogs'&&p.url);
+  return [
+    ['メルカリ',`https://jp.mercari.com/search?keyword=${er}&status=on_sale&sort=price&order=asc`,'mer'],
+    ['ヤフオク',`https://auctions.yahoo.co.jp/search/search?p=${er}&s1=cbids&o1=a`],
+    ['Yahoo!フリマ',`https://paypayfleamarket.yahoo.co.jp/search/${er}?open=1&sort=price&order=asc`],
+    ['ラクマ',`https://fril.jp/s?query=${er}&sort=sell_price&order=asc&transaction=selling`],
+    ['ディスクユニオン',`https://diskunion.net/search/product?base_search%5Bkeyword_search%5D=${e(s)}&base_search%5Bformats%5D%5BGeneralFormats%5D%5B%5D=2&base_search%5Borderby%5D=10`],
+    ['Discogs',dsc?dsc.url:`https://www.discogs.com/search/?q=${e(s)}&type=master&format=Vinyl`],
+    ['Yahoo!ショッピング',`https://shopping.yahoo.co.jp/search?p=${er}&X=2`],
+  ].map(([n,u,c])=>`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"${c?` class="${c}"`:''}>${n}</a>`).join('');
+}
+function render(){
+  const f=$('q').value.trim().toLowerCase(),so=$('sort').value;
+  const vis=wishes.filter(w=>!f||`${w.artist} ${w.title} ${w.keywords||''} ${w.note||''}`.toLowerCase().includes(f))
+    .sort((a,b)=>so==='new'?Date.parse(b.created_at)-Date.parse(a.created_at)
+      :so==='cheap'?(a.best?.price??1e12)-(b.best?.price??1e12)
+      :so==='name'?(a.artist||'').localeCompare(b.artist||'','ja')||(a.title||'').localeCompare(b.title||'','ja')
+      :(b.deal-a.deal)||((a.best?.price??1e12)-(b.best?.price??1e12)));
+  $('sN').textContent=wishes.length;$('sDeal').textContent=wishes.filter(w=>w.deal).length;
+  const last=wishes.map(w=>w.checked_at).filter(Boolean).sort().pop();$('sLast').textContent=ago(last)||'まだ';
+  $('list').innerHTML=vis.length?vis.map(w=>{
+    const rows=['yahoo','discogs'].map(k=>{const p=w.ps.find(x=>x.source===k);
+      if(!p)return '';
+      if(p.price==null)return `<div><span>${SRC[k]}</span><span class="p">—</span><span class="d">見つかりませんでした</span></div>`;
+      const low=p.low_ever!=null&&p.low_ever<p.price?` ／ これまでの最安 ${yen(p.low_ever)}`:'';
+      return `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><span>${SRC[k]}</span><span class="p num">${yen(p.price)}</span><span class="d">${esc([p.condition,p.extra,p.item_title].filter(Boolean).join('・'))}${low}</span></a>`}).join('');
+    const status=w.recheck?'調べ直し待ち（15分以内）':w.checked_at?ago(w.checked_at)+'に確認':'Pi が調べるのを待っています（15分以内）';
+    return `<li class="card${w.deal?' deal':''}" data-id="${esc(w.id)}">
+      <div><div class="t">${esc(w.title)}${w.deal?'<span class="badge">買い時</span>':''}</div><div class="a">${esc(w.artist||'—')}${w.note?' · '+esc(w.note):''}</div></div>
+      <div class="price"><b class="num">${yen(w.best?.price)}</b><span>${w.max_price!=null?'目標 '+yen(w.max_price):'目標なし'}</span></div>
+      ${rows?`<div class="src">${rows}</div>`:''}
+      <div class="shops">${shops(w)}</div>
+      <div class="acts"><span class="note">${status}</span><span style="display:flex;gap:6px">
+        <button class="ghost" data-act="re">調べ直す</button><button class="ghost" data-act="ed">編集</button><button class="del" data-act="del">削除</button></span></div>
+    </li>`}).join(''):`<li class="empty">${f?'見つかりません':'まだ登録がありません。上の欄にアーティストとタイトルを入れて「登録」'}</li>`;
+}
+$('q').oninput=render;$('sort').onchange=render;$('reload').onclick=load;
+
+const val=id=>$(id).value.trim();
+const numOrNull=id=>{const v=val(id);return v===''?null:Math.max(0,Math.round(Number(v)))};
+$('add').onsubmit=async e=>{e.preventDefault();$('aErr').textContent='';
+  const row={artist:val('aA')||null,title:val('aT'),max_price:numOrNull('aM'),keywords:val('aK')||null,discogs_id:val('aD')||null,note:val('aN')||null};
+  if(!row.title)return;
+  try{await api('wishes',{method:'POST',body:JSON.stringify(row)});['aA','aT','aM','aK','aD','aN'].forEach(i=>$(i).value='');$('aA').focus();load()}
+  catch(err){$('aErr').textContent=err.message==='login'?'ログインし直してください':'登録できませんでした: '+err.message}};
+
+$('list').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;
+  const w=wishes.find(x=>x.id===b.closest('.card').dataset.id);if(!w)return;
+  const path='wishes?id=eq.'+encodeURIComponent(w.id);
+  try{
+    if(b.dataset.act==='re'){await api(path,{method:'PATCH',body:JSON.stringify({recheck:true})});load()}
+    else if(b.dataset.act==='del'){
+      if(!b.classList.contains('sure')){b.classList.add('sure');b.textContent='本当に削除';setTimeout(()=>{b.classList.remove('sure');b.textContent='削除'},4000);return}
+      await api(path,{method:'DELETE'});load()}
+    else{editing=w;$('eA').value=w.artist||'';$('eT').value=w.title||'';$('eM').value=w.max_price??'';$('eK').value=w.keywords||'';$('eD').value=w.discogs_id||'';$('eN').value=w.note||'';$('eErr').textContent='';$('dlg').showModal()}
+  }catch(err){$('mode').textContent='できませんでした: '+err.message}};
+$('cancel').onclick=()=>$('dlg').close();
+$('form').onsubmit=async e=>{e.preventDefault();const w=editing;if(!w)return;
+  const row={artist:val('eA')||null,title:val('eT'),max_price:numOrNull('eM'),keywords:val('eK')||null,discogs_id:val('eD')||null,note:val('eN')||null};
+  if(!row.title)return;
+  const changed=row.artist!==w.artist||row.title!==w.title||row.keywords!==w.keywords||row.discogs_id!==w.discogs_id;
+  if(changed)row.recheck=true;
+  try{await api('wishes?id=eq.'+encodeURIComponent(w.id),{method:'PATCH',body:JSON.stringify(row)});$('dlg').close();load()}
+  catch(err){$('eErr').textContent='保存できませんでした: '+err.message}};
+
+load();
+setInterval(()=>{if(auth&&!document.hidden&&!$('dlg').open)load()},120000);
+}
+</script>
+</body>
+</html>

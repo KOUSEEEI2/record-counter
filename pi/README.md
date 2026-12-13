@@ -58,3 +58,13 @@ sudo systemctl start record-counter
 
 ## Supabase（スマホで見る）
 supabase.sql を SQL Editor で実行し、config.ini の `[supabase]` に URL と secret キー。
+
+## 欲しいレコードの最安値（prices.py）
+1. Supabase の SQL Editor に `wishlist.sql` を貼って Run。
+2. キーを取る（どちらか片方でも動く・無料）
+   - Yahoo!ショッピング: https://e.developer.yahoo.co.jp/register で「Client ID」を発行
+   - Discogs: https://www.discogs.com/settings/developers で「Generate new token」
+3. Pi でファイルを取ってきて設定に追記し、15分ごとのタイマーを入れる。
+   キーは Pi の config.ini にだけ書く（GitHub には載せない）。
+画面 `wish.html` で登録 → 15分以内に Pi が調べ、その後は6時間ごとに調べ直します。
+手で試す: `python3 prices.py test "Oasis" "Morning Glory"`、ログ: `journalctl -u record-prices -n 50`

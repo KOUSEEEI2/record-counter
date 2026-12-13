@@ -1,0 +1,11 @@
+[Unit]
+Description=Record wishlist price check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kouseeei
+WorkingDirectory=/home/kouseeei/record-counter
+ExecStart=/usr/bin/python3 /home/kouseeei/record-counter/prices.py run
+Environment=PYTHONUNBUFFERED=1
