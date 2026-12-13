@@ -59,7 +59,8 @@ def load_config():
         "audio": {"device": "auto", "threshold_db": "-50",
                   "start_seconds": "10", "silence_end_seconds": "15",
                   "min_play_seconds": "60", "window_seconds": "15"},
-        "audd": {"token": "", "max_tries": "3", "retry_seconds": "45", "speed_percent": "0"},
+        "audd": {"token": "", "max_tries": "3", "retry_seconds": "45", "speed_percent": "0",
+                 "max_fails_per_record": "6"},
         "supabase": {"url": "", "key": "", "interval_seconds": "60"},
         "storage": {"db": os.path.join(HERE, "counter.db")},
     })
@@ -137,6 +138,7 @@ class DB:
           seconds INTEGER, track TEXT, synced INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS fp(hash INTEGER, side INTEGER, t INTEGER);
         CREATE INDEX IF NOT EXISTS fp_hash ON fp(hash);
+        CREATE TABLE IF NOT EXISTS audd_fail(record_id TEXT PRIMARY KEY, n INTEGER);
         CREATE TABLE IF NOT EXISTS ops(
           n INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, path TEXT, body TEXT);
         """)
@@ -232,6 +234,16 @@ class DB:
                 return
             self.c.execute("DELETE FROM records WHERE id=?", (rid,))
             self._op("DELETE", f"records?id=eq.{rid}")
+            self.c.commit()
+
+    def fail_count(self, rid):
+        with self.lock:
+            row = self.c.execute("SELECT n FROM audd_fail WHERE record_id=?", (rid,)).fetchone()
+            return row[0] if row else 0
+
+    def add_fail(self, rid):
+        with self.lock:
+            self.c.execute("INSERT INTO audd_fail VALUES(?,1) ON CONFLICT(record_id) DO UPDATE SET n=n+1", (rid,))
             self.c.commit()
 
     def pop_ops(self):
@@ -363,6 +375,15 @@ def supabase_req(url, key, method, path, body=None, prefer="return=minimal"):
         r.read()
 
 
+def supabase_get(url, key, path):
+    headers = {"apikey": key}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(f"{url.rstrip('/')}/rest/v1/{path}", headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
 def supabase_post(url, key, table, rows):
     supabase_req(url, key, "POST", f"{table}?on_conflict=id", rows,
                  prefer="resolution=ignore-duplicates,return=minimal")
@@ -392,6 +413,17 @@ def sync_once(db, cfg):
         for n, method, path, body in ops:
             supabase_req(url, key, method, path, body)
             db.done_op(n)
+        # アプリで名前を付けた未登録の盤は、Pi 側の名前も合わせる（AudD に聞かなくなる）
+        unk = db.rows("SELECT id FROM records WHERE title LIKE '未登録%'")
+        if unk:
+            ids = ",".join(r[0] for r in unk)
+            for r in supabase_get(url, key, f"records?select=id,title,artist&id=in.({ids})"):
+                if r.get("title") and not r["title"].startswith("未登録"):
+                    with db.lock:
+                        db.c.execute("UPDATE records SET title=?, artist=?, source='manual' WHERE id=?",
+                                     (r["title"], r.get("artist") or "", r["id"]))
+                        db.c.commit()
+                    log(f"アプリで付けた名前を反映: {r['title']}")
         if recs or sides or plays or ops:
             log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
         return True
@@ -491,6 +523,7 @@ class Counter:
         self.retry_s = cfg.getint("audd", "retry_seconds")
         # レコードの回転が速い/遅いときの補正（+4 なら4%速いので、AudDには遅くして送る）
         self.speed_pct = cfg.getfloat("audd", "speed_percent")
+        self.max_fails = cfg.getint("audd", "max_fails_per_record")
         self.db = DB(cfg["storage"]["db"])
         self.sess = None
         self.recent = []
@@ -534,6 +567,8 @@ class Counter:
                 self.flush_pending()
                 info = self.db.side(side)
                 s.resolve = bool(self.token) and info[4].startswith("未登録")
+                if s.resolve and self.db.fail_count(info[3]) >= self.max_fails:
+                    s.resolve = False      # 何度調べても分からない盤はもう問い合わせない
                 if s.resolve:
                     self.try_resolve(chunk)
                 return
@@ -572,7 +607,15 @@ class Counter:
         s.api_last = elapsed
         log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
         res = audd_recognize(self.token, speed_fix(chunk[-SR * 12:], self.speed_pct))
+        rid = self.db.side(s.side)[3]
         if not res:
+            self.db.add_fail(rid)
+            n = self.db.fail_count(rid)
+            if n >= self.max_fails:
+                s.resolve = False
+                log(f"この盤は AudD で{n}回分からなかったので、今後は問い合わせません（アプリで名前を付けてください）")
+            else:
+                log(f"分かりませんでした（この盤で通算{n}回 / 上限{self.max_fails}回）")
             return
         s.resolve = False
         s.track = res["title"]
