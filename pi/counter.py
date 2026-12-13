@@ -63,6 +63,7 @@ def load_config():
                  "max_fails_per_record": "6"},
         "supabase": {"url": "", "key": "", "interval_seconds": "60"},
         "storage": {"db": os.path.join(HERE, "counter.db")},
+        "musicbrainz": {"contact": ""},
     })
     cfg.read(os.path.join(HERE, "config.ini"), encoding="utf-8")
     return cfg
@@ -335,15 +336,25 @@ def audd_recognize(token, samples, rate=SR):
     return out
 
 
+MB_CONTACT = ""   # config.ini の [musicbrainz] contact（MusicBrainz が求める連絡先）
+
+
 def musicbrainz_lookup(title, artist, isrc=None):
     """MusicBrainz（無料・登録不要）で、その曲が入っている元のアルバムを探す"""
+    ua = "RecordPlayCounter/1.1" + (f" ( {MB_CONTACT} )" if MB_CONTACT else "")
+
     def q(query):
         url = ("https://musicbrainz.org/ws/2/recording?fmt=json&limit=25&query="
                + urllib.parse.quote(query))
-        req = urllib.request.Request(url, headers={"User-Agent": "record-counter/1.0",
-                                                   "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.load(r).get("recordings") or []
+        req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
+        for wait in (2, 5, 10, None):          # 混んでいる(503)ときは少し待ってやり直す
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return json.load(r).get("recordings") or []
+            except urllib.error.HTTPError as e:
+                if e.code != 503 or wait is None:
+                    raise
+                time.sleep(wait)
     try:
         if isrc:
             found = original_album(q(f"isrc:{isrc}"))
@@ -805,7 +816,9 @@ def cmd_status(cfg):
 
 
 def main():
+    global MB_CONTACT
     cfg = load_config()
+    MB_CONTACT = cfg["musicbrainz"]["contact"].strip()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "level":
         cmd_level(cfg)
