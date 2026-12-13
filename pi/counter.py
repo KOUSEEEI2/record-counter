@@ -304,7 +304,9 @@ def audd_recognize(token, samples, rate=SR):
         log("AudD に接続できません:", e)
         return None
     if os.environ.get("AUDD_DEBUG"):
-        print("AudD の返事:", json.dumps(data, ensure_ascii=False)[:600])
+        print("AudD の返事:", json.dumps(data, ensure_ascii=False)[:300])
+        with open(os.path.join(HERE, "audd_last.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
     if data.get("status") != "success":
         log("AudD エラー:", data.get("error"))
         return None
@@ -317,16 +319,43 @@ def audd_recognize(token, samples, rate=SR):
            "album": res.get("album") or album.get("name") or res.get("title") or "",
            "track_number": sp.get("track_number"), "total_tracks": album.get("total_tracks"),
            "side": None}
+    orig = None
     try:
         orig = original_album(res.get("musicbrainz") or [])
     except Exception as e:
-        log("MusicBrainz 情報を読めませんでした:", e)
-        orig = None
+        log("AudD の MusicBrainz 情報を読めませんでした:", e)
+    if not orig:
+        isrc = ((sp.get("external_ids") or {}).get("isrc")
+                or (res.get("apple_music") or {}).get("isrc"))
+        orig = musicbrainz_lookup(out["title"], out["artist"], isrc)
     if orig:
         if orig["album"] != out["album"]:
             log(f"ベスト盤などではなく元のアルバムを使います: {out['album']} → {orig['album']}")
         out.update({k: v for k, v in orig.items() if v})
     return out
+
+
+def musicbrainz_lookup(title, artist, isrc=None):
+    """MusicBrainz（無料・登録不要）で、その曲が入っている元のアルバムを探す"""
+    def q(query):
+        url = ("https://musicbrainz.org/ws/2/recording?fmt=json&limit=25&query="
+               + urllib.parse.quote(query))
+        req = urllib.request.Request(url, headers={"User-Agent": "record-counter/1.0",
+                                                   "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r).get("recordings") or []
+    try:
+        if isrc:
+            found = original_album(q(f"isrc:{isrc}"))
+            if found:
+                return found
+            time.sleep(1.1)                      # MusicBrainz は1秒に1回まで
+        t = title.replace('"', "")
+        a = artist.replace('"', "")
+        return original_album(q(f'recording:"{t}" AND artist:"{a}"'))
+    except Exception as e:
+        log("MusicBrainz に接続できません:", e)
+        return None
 
 
 def original_album(recordings):
@@ -413,17 +442,23 @@ def sync_once(db, cfg):
         for n, method, path, body in ops:
             supabase_req(url, key, method, path, body)
             db.done_op(n)
-        # アプリで名前を付けた未登録の盤は、Pi 側の名前も合わせる（AudD に聞かなくなる）
-        unk = db.rows("SELECT id FROM records WHERE title LIKE '未登録%'")
-        if unk:
-            ids = ",".join(r[0] for r in unk)
-            for r in supabase_get(url, key, f"records?select=id,title,artist&id=in.({ids})"):
-                if r.get("title") and not r["title"].startswith("未登録"):
-                    with db.lock:
-                        db.c.execute("UPDATE records SET title=?, artist=?, source='manual' WHERE id=?",
-                                     (r["title"], r.get("artist") or "", r["id"]))
-                        db.c.commit()
-                    log(f"アプリで付けた名前を反映: {r['title']}")
+        # アプリで付けた名前・面の名前を Pi 側にも合わせる（クラウドの名前が正）
+        names = {r[0]: (r[1], r[2]) for r in db.rows("SELECT id, title, artist FROM records")}
+        for r in supabase_get(url, key, "records?select=id,title,artist"):
+            cur = names.get(r["id"])
+            new = (r.get("title") or "", r.get("artist") or "")
+            if cur and new[0] and cur != new:
+                with db.lock:
+                    db.c.execute("UPDATE records SET title=?, artist=?, source=CASE WHEN title LIKE '未登録%' "
+                                 "THEN 'manual' ELSE source END WHERE id=?", (new[0], new[1], r["id"]))
+                    db.c.commit()
+                log(f"アプリで付けた名前を反映: {cur[0]} → {new[0]}")
+        labels = {r[0]: r[1] for r in db.rows("SELECT id, label FROM sides")}
+        for r in supabase_get(url, key, "sides?select=id,label"):
+            if r["id"] in labels and r.get("label") and labels[r["id"]] != r["label"]:
+                with db.lock:
+                    db.c.execute("UPDATE sides SET label=? WHERE id=?", (r["label"], r["id"]))
+                    db.c.commit()
         if recs or sides or plays or ops:
             log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
         return True
@@ -776,6 +811,8 @@ def main():
         cmd_level(cfg)
     elif cmd == "status":
         cmd_status(cfg)
+    elif cmd == "test-mb":
+        print(musicbrainz_lookup(sys.argv[2], sys.argv[3]) or "見つかりませんでした")
     elif cmd == "test-audd":
         cmd_test_audd(cfg)
     elif cmd == "sync":
