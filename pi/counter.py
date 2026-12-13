@@ -264,6 +264,16 @@ def to_wav(samples, rate=SR):
     return buf.getvalue()
 
 
+def speed_fix(samples, pct):
+    """pct% 速く回っている音を、本来の速さ・音程に戻す（サンプリング周波数はそのまま）"""
+    if not pct:
+        return samples
+    f = 1 + pct / 100
+    x = samples.astype(np.float32)
+    pos = np.arange(0, len(x) - 1, 1 / f)
+    return np.interp(pos, np.arange(len(x)), x).astype(np.int16)
+
+
 def audd_recognize(token, samples, rate=SR):
     """→ dict(title, artist, album, track_number, total_tracks) か None"""
     boundary = uuid.uuid4().hex
@@ -435,7 +445,7 @@ class Counter:
         self.max_tries = cfg.getint("audd", "max_tries")
         self.retry_s = cfg.getint("audd", "retry_seconds")
         # レコードの回転が速い/遅いときの補正（+4 なら4%速いので、AudDには遅くして送る）
-        self.audd_rate = int(round(SR / (1 + cfg.getfloat("audd", "speed_percent") / 100)))
+        self.speed_pct = cfg.getfloat("audd", "speed_percent")
         self.db = DB(cfg["storage"]["db"])
         self.sess = None
         self.recent = []
@@ -488,7 +498,7 @@ class Counter:
                 s.api_tries += 1
                 s.api_last = elapsed
                 log(f"Pi内に一致なし → AudD に問い合わせ（{s.api_tries}回目）")
-                res = audd_recognize(self.token, chunk[-SR * 12:], self.audd_rate)
+                res = audd_recognize(self.token, speed_fix(chunk[-SR * 12:], self.speed_pct))
                 if res:
                     self.side_from_api(res)
         else:
@@ -514,7 +524,7 @@ class Counter:
         s.api_tries += 1
         s.api_last = elapsed
         log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
-        res = audd_recognize(self.token, chunk[-SR * 12:], self.audd_rate)
+        res = audd_recognize(self.token, speed_fix(chunk[-SR * 12:], self.speed_pct))
         if not res:
             return
         s.resolve = False
@@ -639,15 +649,19 @@ def cmd_test_audd(cfg):
         f.write(to_wav(hi, rate))
     print("録音した音を test.wav に保存しました")
     os.environ["AUDD_DEBUG"] = "1"
-    pct = float(sys.argv[2]) if len(sys.argv) > 2 else cfg.getfloat("audd", "speed_percent")
-    r = int(round(rate / (1 + pct / 100)))
-    print(f"回転の補正 {pct:+g}% で問い合わせます")
-    res = audd_recognize(token, hi, r)
-    if res:
-        print(f"分かりました → {res['artist']} / {res['title']}（アルバム: {res['album']}、"
-              f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
+    if len(sys.argv) > 2:
+        tries = [float(sys.argv[2])]
     else:
-        print("分かりませんでした")
+        tries = [0, 4, -2, 2, 6, -4]
+        print(f"回転の補正を {len(tries)} 通り試します（最大 {len(tries)} 回分使います）")
+    for pct in tries:
+        res = audd_recognize(token, speed_fix(hi, pct), rate)
+        if res:
+            print(f"補正 {pct:+g}%: 分かりました → {res['artist']} / {res['title']}（アルバム: {res['album']}、"
+                  f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
+            print(f"→ config.ini の speed_percent を {pct:g} にしてください")
+            return
+        print(f"補正 {pct:+g}%: 分かりませんでした")
 
 
 def cmd_status(cfg):
