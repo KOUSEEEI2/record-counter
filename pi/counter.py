@@ -278,7 +278,7 @@ def audd_recognize(token, samples, rate=SR):
     """→ dict(title, artist, album, track_number, total_tracks) か None"""
     boundary = uuid.uuid4().hex
     parts = []
-    for k, v in (("api_token", token), ("return", "spotify")):
+    for k, v in (("api_token", token), ("return", "spotify,musicbrainz")):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
                  f'Content-Type: audio/wav\r\n\r\n'.encode() + to_wav(samples, rate) + b"\r\n")
@@ -301,9 +301,54 @@ def audd_recognize(token, samples, rate=SR):
         return None
     sp = res.get("spotify") or {}
     album = (sp.get("album") or {})
-    return {"title": res.get("title") or "", "artist": res.get("artist") or "",
-            "album": res.get("album") or album.get("name") or res.get("title") or "",
-            "track_number": sp.get("track_number"), "total_tracks": album.get("total_tracks")}
+    out = {"title": res.get("title") or "", "artist": res.get("artist") or "",
+           "album": res.get("album") or album.get("name") or res.get("title") or "",
+           "track_number": sp.get("track_number"), "total_tracks": album.get("total_tracks"),
+           "side": None}
+    try:
+        orig = original_album(res.get("musicbrainz") or [])
+    except Exception as e:
+        log("MusicBrainz 情報を読めませんでした:", e)
+        orig = None
+    if orig:
+        if orig["album"] != out["album"]:
+            log(f"ベスト盤などではなく元のアルバムを使います: {out['album']} → {orig['album']}")
+        out.update({k: v for k, v in orig.items() if v})
+    return out
+
+
+def original_album(recordings):
+    """MusicBrainz の情報から、ベスト盤やライブ盤ではない一番古いオリジナルアルバムを選ぶ。
+    レコード盤（Vinyl）の情報があれば、曲番号（A1, B2 など）から面も分かる。"""
+    cands = []
+    for rec in recordings if isinstance(recordings, list) else [recordings]:
+        for rel in rec.get("releases") or []:
+            rg = rel.get("release-group") or {}
+            if rg.get("primary-type") != "Album" or rg.get("secondary-types"):
+                continue
+            if rel.get("status") not in (None, "Official"):
+                continue
+            date = rel.get("date") or rg.get("first-release-date") or "9999"
+            side, pos, count = None, None, None
+            vinyl = False
+            for m in rel.get("media") or []:
+                tracks = m.get("track") or m.get("tracks") or []
+                if tracks:
+                    t = tracks[0]
+                    num = str(t.get("number") or "")
+                    pos, count = t.get("position"), m.get("track-count")
+                    if "vinyl" in (m.get("format") or "").lower():
+                        vinyl = True
+                        if num[:1].isalpha():
+                            side = num[:1].upper()
+                    break
+            cands.append((rg.get("id") or rel.get("title"), date, not vinyl, rel.get("title"), side, pos, count))
+    if not cands:
+        return None
+    first = min(cands, key=lambda c: c[1])        # 一番古いリリースのアルバム
+    same = sorted([c for c in cands if c[0] == first[0]], key=lambda c: (c[2], c[1]))
+    best = same[0]                                 # そのアルバムの中で、レコード盤の情報を優先
+    return {"album": best[3], "side": best[4], "track_number": best[5], "total_tracks": best[6]}
 
 
 # ---------------------------------------------------------------- クラウド同期 (Supabase)
@@ -510,6 +555,8 @@ class Counter:
 
     @staticmethod
     def guess_label(res):
+        if res.get("side"):
+            return res["side"]
         tn, tt = res.get("track_number"), res.get("total_tracks")
         if tn and tt and tt >= 2:
             return "B" if tn > (tt + 1) // 2 else "A"
