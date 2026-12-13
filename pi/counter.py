@@ -344,7 +344,7 @@ def musicbrainz_lookup(title, artist, isrc=None):
     ua = "RecordPlayCounter/1.1" + (f" ( {MB_CONTACT} )" if MB_CONTACT else "")
 
     def q(query):
-        url = ("https://musicbrainz.org/ws/2/recording?fmt=json&limit=25&query="
+        url = ("https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&query="
                + urllib.parse.quote(query))
         req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
         for wait in (2, 5, 10, None):          # 混んでいる(503)ときは少し待ってやり直す
@@ -375,7 +375,17 @@ def musicbrainz_lookup(title, artist, isrc=None):
             time.sleep(1.1)                      # MusicBrainz は1秒に1回まで
         t = title.replace('"', "")
         a = artist.replace('"', "")
-        return original_album(q(f'recording:"{t}" AND artist:"{a}"'))
+        # ライブ盤・ベスト盤を除いた公式スタジオアルバムに絞って探す
+        base = (f'recording:"{t}" AND artist:"{a}" AND primarytype:album AND status:official '
+                'AND NOT secondarytype:live AND NOT secondarytype:compilation '
+                'AND NOT secondarytype:soundtrack AND NOT secondarytype:remix')
+        found = original_album(q(base))
+        if found and not found.get("side"):
+            time.sleep(1.1)                      # レコード盤の情報があれば面も分かる
+            vinyl = original_album(q(base + ' AND format:"12\\" vinyl"'))
+            if vinyl and vinyl["album"] == found["album"]:
+                found = vinyl
+        return found
     except Exception as e:
         log("MusicBrainz に接続できません:", e)
         return None
