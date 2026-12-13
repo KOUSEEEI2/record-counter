@@ -281,6 +281,8 @@ def audd_recognize(token, samples, rate=SR):
     except Exception as e:
         log("AudD に接続できません:", e)
         return None
+    if os.environ.get("AUDD_DEBUG"):
+        print("AudD の返事:", json.dumps(data, ensure_ascii=False)[:600])
     if data.get("status") != "success":
         log("AudD エラー:", data.get("error"))
         return None
@@ -630,7 +632,11 @@ def cmd_test_audd(cfg):
     if len(hi) < rate * 5:
         print("録音できませんでした:", p.stderr.decode(errors="replace").strip())
         return
-    print(f"音の大きさ {level_db(hi):.1f} dB")
+    print(f"音の大きさ {level_db(hi):.1f} dB  /  いちばん大きい瞬間 {np.abs(hi.astype(np.int32)).max()} (32767で音割れ)")
+    with open(os.path.join(HERE, "test.wav"), "wb") as f:
+        f.write(to_wav(hi, rate))
+    print("録音した音を test.wav に保存しました")
+    os.environ["AUDD_DEBUG"] = "1"
     lo = hi[: len(hi) // 4 * 4].reshape(-1, 4).mean(axis=1)
     for name, data, r in (("高音質 44.1kHz", hi, rate), ("普段の音質 11kHz", lo, SR)):
         res = audd_recognize(token, data, r)
