@@ -139,6 +139,8 @@ class DB:
           seconds INTEGER, track TEXT, synced INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS fp(hash INTEGER, side INTEGER, t INTEGER);
         CREATE INDEX IF NOT EXISTS fp_hash ON fp(hash);
+        CREATE TABLE IF NOT EXISTS mb_pending(
+          record_id TEXT PRIMARY KEY, title TEXT, artist TEXT, isrc TEXT, auto_title TEXT);
         CREATE TABLE IF NOT EXISTS audd_fail(record_id TEXT PRIMARY KEY, n INTEGER);
         CREATE TABLE IF NOT EXISTS ops(
           n INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, path TEXT, body TEXT);
@@ -239,6 +241,36 @@ class DB:
             self._op("DELETE", f"records?id=eq.{rid}")
             self.c.commit()
 
+    def add_mb_pending(self, rid, track, artist, isrc):
+        with self.lock:
+            t = self.c.execute("SELECT title FROM records WHERE id=?", (rid,)).fetchone()[0]
+            self.c.execute("INSERT OR REPLACE INTO mb_pending VALUES(?,?,?,?,?)",
+                           (rid, track, artist, isrc, t))
+            self.c.commit()
+
+    def apply_album(self, rid, album, artist, auto_title):
+        """仮の名前（AudD のアルバム名）を、元のアルバム名に直す。同じアルバムがあればまとめる"""
+        other = self.find_record(album, artist)
+        if other and other[0] != rid:
+            with self.lock:
+                used = {r[0] for r in self.c.execute("SELECT label FROM sides WHERE record_id=?", (other[0],))}
+                mine = self.c.execute("SELECT num, label FROM sides WHERE record_id=?", (rid,)).fetchall()
+            for num, label in mine:
+                new = label if label not in used else next((x for x in "ABCDEFGH" if x not in used), label)
+                used.add(new)
+                self.move_side(num, other[0], new)
+            self.delete_record_if_empty(rid)
+            return "merged"
+        with self.lock:
+            cur = self.c.execute("SELECT title FROM records WHERE id=?", (rid,)).fetchone()
+            if not cur or cur[0] != auto_title:
+                return "skipped"            # もうアプリで名前を直していたら触らない
+            self.c.execute("UPDATE records SET title=? WHERE id=?", (album, rid))
+            self._op("PATCH", f"records?id=eq.{rid}&title=eq.{urllib.parse.quote(auto_title)}",
+                     {"title": album})
+            self.c.commit()
+        return "renamed"
+
     def fail_count(self, rid):
         with self.lock:
             row = self.c.execute("SELECT n FROM audd_fail WHERE record_id=?", (rid,)).fetchone()
@@ -331,6 +363,9 @@ def audd_recognize(token, samples, rate=SR):
         isrc = ((sp.get("external_ids") or {}).get("isrc")
                 or (res.get("apple_music") or {}).get("isrc"))
         orig = musicbrainz_lookup(out["title"], out["artist"], isrc)
+        if orig == MB_ERROR:
+            out["mb_pending"] = isrc or ""
+            orig = None
     if orig:
         if orig["album"] != out["album"]:
             log(f"ベスト盤などではなく元のアルバムを使います: {out['album']} → {orig['album']}")
@@ -338,6 +373,7 @@ def audd_recognize(token, samples, rate=SR):
     return out
 
 
+MB_ERROR = "error"
 MB_CONTACT = ""   # config.ini の [musicbrainz] contact（MusicBrainz が求める連絡先）
 
 
@@ -394,8 +430,8 @@ def musicbrainz_lookup(title, artist, isrc=None):
                 return found
         return None
     except Exception as e:
-        log("MusicBrainz に接続できません:", e)
-        return None
+        log("MusicBrainz に接続できません（あとで自動でやり直します）:", e)
+        return MB_ERROR
 
 
 def original_album(recordings):
@@ -511,10 +547,34 @@ def sync_once(db, cfg):
     return False
 
 
+def retry_musicbrainz(db):
+    """MusicBrainz が混んでいて調べられなかった盤を、あとから調べ直す"""
+    for rid, track, artist, isrc, auto_title in db.rows("SELECT * FROM mb_pending"):
+        found = musicbrainz_lookup(track, artist, isrc or None)
+        if found == MB_ERROR:
+            return                                   # まだ混んでいる。次の機会に
+        with db.lock:
+            db.c.execute("DELETE FROM mb_pending WHERE record_id=?", (rid,))
+            db.c.commit()
+        if found and found["album"]:
+            r = db.apply_album(rid, found["album"], artist, auto_title)
+            if r != "skipped":
+                log(f"MusicBrainz で調べ直しました: {auto_title} → {found['album']}"
+                    + ("（同じアルバムにまとめました）" if r == "merged" else ""))
+        time.sleep(1.1)
+
+
 def sync_loop(db, cfg):
     interval = cfg.getint("supabase", "interval_seconds")
+    n = 0
     while True:
+        if n % 10 == 0:                              # 10分ごと
+            try:
+                retry_musicbrainz(db)
+            except Exception as e:
+                log("MusicBrainz の調べ直しに失敗:", e)
         sync_once(db, cfg)
+        n += 1
         time.sleep(interval)
 
 
@@ -712,6 +772,8 @@ class Counter:
             if guess and guess != label:
                 self.db.move_side(num, rid, guess)
             log(f"未登録だった盤は {artist} / {title} でした（名前を付けました）")
+        if "mb_pending" in res:
+            self.db.add_mb_pending(self.db.side(num)[3], res["title"], res["artist"], res["mb_pending"])
 
     def set_side(self, num, why):
         self.sess.side = num
@@ -747,6 +809,8 @@ class Counter:
                 num = sorted(sides, key=lambda x: x[2] or "")[0][0]
         self.set_side(num, f"AudD: {res['title']}")
         self.flush_pending()
+        if "mb_pending" in res:
+            self.db.add_mb_pending(self.db.side(num)[3], res["title"], res["artist"], res["mb_pending"])
 
     def end_session(self):
         s = self.sess
@@ -771,7 +835,7 @@ class Counter:
         dev = self.cfg["audio"]["device"]
         q = queue.Queue(maxsize=600)
         threading.Thread(target=recorder, args=(dev, q), daemon=True).start()
-        if self.cfg["supabase"]["url"].strip():
+        if True:   # 同期（設定があれば）と MusicBrainz の調べ直し
             threading.Thread(target=sync_loop, args=(self.db, self.cfg), daemon=True).start()
         log(f"待機中（機器 {dev}、しきい値 {self.thr} dB、AudD {'あり' if self.token else 'なし'}）")
         while True:
@@ -855,6 +919,16 @@ def main():
         cmd_level(cfg)
     elif cmd == "status":
         cmd_status(cfg)
+    elif cmd == "recheck":
+        db = DB(cfg["storage"]["db"])
+        for rid, title, artist in db.rows("SELECT id, title, artist FROM records WHERE source='audd'"):
+            t = db.rows("SELECT p.track FROM plays p JOIN sides s ON s.id=p.side_id "
+                        "WHERE s.record_id=? AND p.track<>'' ORDER BY p.started_at DESC LIMIT 1", (rid,))
+            if t:
+                db.add_mb_pending(rid, t[0][0], artist, "")
+        retry_musicbrainz(db)
+        sync_once(db, cfg)
+        print("調べ直しました（python3 counter.py status で確認できます）")
     elif cmd == "test-mb":
         os.environ["MB_DEBUG"] = "1"
         print(musicbrainz_lookup(sys.argv[2], sys.argv[3]) or "見つかりませんでした")
