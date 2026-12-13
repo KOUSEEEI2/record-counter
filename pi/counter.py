@@ -59,7 +59,7 @@ def load_config():
         "audio": {"device": "auto", "threshold_db": "-50",
                   "start_seconds": "10", "silence_end_seconds": "15",
                   "min_play_seconds": "60", "window_seconds": "15"},
-        "audd": {"token": "", "max_tries": "3", "retry_seconds": "45"},
+        "audd": {"token": "", "max_tries": "3", "retry_seconds": "45", "speed_percent": "0"},
         "supabase": {"url": "", "key": "", "interval_seconds": "60"},
         "storage": {"db": os.path.join(HERE, "counter.db")},
     })
@@ -434,6 +434,8 @@ class Counter:
         self.token = cfg["audd"]["token"].strip()
         self.max_tries = cfg.getint("audd", "max_tries")
         self.retry_s = cfg.getint("audd", "retry_seconds")
+        # レコードの回転が速い/遅いときの補正（+4 なら4%速いので、AudDには遅くして送る）
+        self.audd_rate = int(round(SR / (1 + cfg.getfloat("audd", "speed_percent") / 100)))
         self.db = DB(cfg["storage"]["db"])
         self.sess = None
         self.recent = []
@@ -486,7 +488,7 @@ class Counter:
                 s.api_tries += 1
                 s.api_last = elapsed
                 log(f"Pi内に一致なし → AudD に問い合わせ（{s.api_tries}回目）")
-                res = audd_recognize(self.token, chunk[-SR * 12:])
+                res = audd_recognize(self.token, chunk[-SR * 12:], self.audd_rate)
                 if res:
                     self.side_from_api(res)
         else:
@@ -512,7 +514,7 @@ class Counter:
         s.api_tries += 1
         s.api_last = elapsed
         log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
-        res = audd_recognize(self.token, chunk[-SR * 12:])
+        res = audd_recognize(self.token, chunk[-SR * 12:], self.audd_rate)
         if not res:
             return
         s.resolve = False
@@ -624,7 +626,7 @@ def cmd_test_audd(cfg):
     if dev == "auto":
         dev = find_capture_device() or dev
     print(f"録音機器 {dev}。レコードをかけたまま待ってください（曲の途中がおすすめ）。")
-    print("12秒録音して、高音質と普段の音質の2通りで AudD に問い合わせます（2回分使います）…")
+    print("12秒録音して AudD に問い合わせます…")
     rate = 44100
     p = subprocess.run(["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(rate), "-c", "1",
                         "-t", "raw", "-d", "12"], capture_output=True)
@@ -637,14 +639,15 @@ def cmd_test_audd(cfg):
         f.write(to_wav(hi, rate))
     print("録音した音を test.wav に保存しました")
     os.environ["AUDD_DEBUG"] = "1"
-    lo = hi[: len(hi) // 4 * 4].reshape(-1, 4).mean(axis=1)
-    for name, data, r in (("高音質 44.1kHz", hi, rate), ("普段の音質 11kHz", lo, SR)):
-        res = audd_recognize(token, data, r)
-        if res:
-            print(f"{name}: 分かりました → {res['artist']} / {res['title']}（アルバム: {res['album']}、"
-                  f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
-        else:
-            print(f"{name}: 分かりませんでした")
+    pct = float(sys.argv[2]) if len(sys.argv) > 2 else cfg.getfloat("audd", "speed_percent")
+    r = int(round(rate / (1 + pct / 100)))
+    print(f"回転の補正 {pct:+g}% で問い合わせます")
+    res = audd_recognize(token, hi, r)
+    if res:
+        print(f"分かりました → {res['artist']} / {res['title']}（アルバム: {res['album']}、"
+              f"{res['track_number'] or '?'}曲目 / 全{res['total_tracks'] or '?'}曲）")
+    else:
+        print("分かりませんでした")
 
 
 def cmd_status(cfg):
