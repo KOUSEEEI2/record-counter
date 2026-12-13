@@ -343,8 +343,8 @@ def musicbrainz_lookup(title, artist, isrc=None):
     """MusicBrainz（無料・登録不要）で、その曲が入っている元のアルバムを探す"""
     ua = "RecordPlayCounter/1.1" + (f" ( {MB_CONTACT} )" if MB_CONTACT else "")
 
-    def q(query):
-        url = ("https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&query="
+    def q(query, offset=0):
+        url = (f"https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&offset={offset}&query="
                + urllib.parse.quote(query))
         req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
         for wait in (2, 5, 10, None):          # 混んでいる(503)ときは少し待ってやり直す
@@ -357,7 +357,7 @@ def musicbrainz_lookup(title, artist, isrc=None):
                     recs = data.get("recordings") or []
                     rels = [rel for rc in recs for rel in rc.get("releases") or []]
                     albums = [rel for rel in rels if (rel.get("release-group") or {}).get("primary-type") == "Album"]
-                    print(f"検索: {query}\n  曲 {len(recs)}件 / 収録盤 {len(rels)}件 / うちアルバム {len(albums)}件")
+                    print(f"検索: {query}（{offset}件目から）\n  曲 {len(recs)}件 / 収録盤 {len(rels)}件 / うちアルバム {len(albums)}件")
                     for rel in rels[:8]:
                         rg = rel.get("release-group") or {}
                         print("   -", rel.get("title"), rel.get("date"), rel.get("status"),
@@ -375,17 +375,22 @@ def musicbrainz_lookup(title, artist, isrc=None):
             time.sleep(1.1)                      # MusicBrainz は1秒に1回まで
         t = title.replace('"', "")
         a = artist.replace('"', "")
-        # ライブ盤・ベスト盤を除いた公式スタジオアルバムに絞って探す
-        base = (f'recording:"{t}" AND artist:"{a}" AND primarytype:album AND status:official '
-                'AND NOT secondarytype:live AND NOT secondarytype:compilation '
-                'AND NOT secondarytype:soundtrack AND NOT secondarytype:remix')
-        found = original_album(q(base))
-        if found and not found.get("side"):
-            time.sleep(1.1)                      # レコード盤の情報があれば面も分かる
-            vinyl = original_album(q(base + ' AND format:"12\\" vinyl"'))
-            if vinyl and vinyl["album"] == found["album"]:
-                found = vinyl
-        return found
+        # 有名な曲はライブ盤などが大量にあるので、条件を変えながら数ページ分を見て、
+        # こちら側でライブ盤・ベスト盤を除いたオリジナルアルバムを選ぶ
+        base = f'recording:"{t}" AND artist:"{a}"'
+        for query in (base + " AND primarytype:album AND status:official",
+                      base + " AND primarytype:album", base):
+            recs = []
+            for offset in (0, 100, 200):
+                time.sleep(1.1)                  # MusicBrainz は1秒に1回まで
+                page = q(query, offset)
+                recs += page
+                if len(page) < 100:
+                    break
+            found = original_album(recs)
+            if found:
+                return found
+        return None
     except Exception as e:
         log("MusicBrainz に接続できません:", e)
         return None
