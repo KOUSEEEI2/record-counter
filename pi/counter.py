@@ -172,10 +172,12 @@ class DB:
                 "JOIN records r ON r.id = s.record_id WHERE s.num=?", (num,)).fetchone()
 
     def find_record(self, title, artist):
+        norm = lambda x: " ".join((x or "").lower().replace("’", "'").replace("‘", "'").split())
         with self.lock:
-            return self.c.execute(
-                "SELECT id FROM records WHERE lower(title)=lower(?) AND lower(artist)=lower(?)",
-                (title, artist)).fetchone()
+            for rid, t, a in self.c.execute("SELECT id, title, artist FROM records"):
+                if norm(t) == norm(title) and norm(a) == norm(artist):
+                    return (rid,)
+        return None
 
     def create_record(self, title, artist, source):
         rid = str(uuid.uuid4())
@@ -416,6 +418,8 @@ def original_album(recordings):
                     t = tracks[0]
                     num = str(t.get("number") or "")
                     pos, count = t.get("position"), m.get("track-count")
+                    if pos is None and m.get("track-offset") is not None:
+                        pos = int(m["track-offset"]) + 1
                     if "vinyl" in (m.get("format") or "").lower():
                         vinyl = True
                         if num[:1].isalpha():
@@ -425,8 +429,8 @@ def original_album(recordings):
     if not cands:
         return None
     first = min(cands, key=lambda c: c[1])        # 一番古いリリースのアルバム
-    same = sorted([c for c in cands if c[0] == first[0]], key=lambda c: (c[2], c[1]))
-    best = same[0]                                 # そのアルバムの中で、レコード盤の情報を優先
+    same = sorted([c for c in cands if c[0] == first[0]], key=lambda c: (c[4] is None, c[2], c[1]))
+    best = same[0]                     # そのアルバムの中で、面(A1など)が分かるレコード盤の情報を優先
     return {"album": best[3], "side": best[4], "track_number": best[5], "total_tracks": best[6]}
 
 
