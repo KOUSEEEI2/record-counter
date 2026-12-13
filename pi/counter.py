@@ -876,12 +876,14 @@ def cmd_test_audd(cfg):
         print("録音できませんでした:", p.stderr.decode(errors="replace").strip())
         return
     print(f"音の大きさ {level_db(hi):.1f} dB  /  いちばん大きい瞬間 {np.abs(hi.astype(np.int32)).max()} (32767で音割れ)")
-    with open(os.path.join(HERE, "test.wav"), "wb") as f:
-        f.write(to_wav(hi, rate))
-    print("録音した音を test.wav に保存しました")
-    os.environ["AUDD_DEBUG"] = "1"
-    if len(sys.argv) > 2:
-        tries = [float(sys.argv[2])]
+    if "--keep" in sys.argv:
+        with open(os.path.join(HERE, "test.wav"), "wb") as f:
+            f.write(to_wav(hi, rate))
+        print("録音した音を test.wav に保存しました（調べ終わったら rm test.wav で消してください）")
+        os.environ["AUDD_DEBUG"] = "1"
+    args = [a for a in sys.argv[2:] if a != "--keep"]
+    if args:
+        tries = [float(args[0])]
     else:
         tries = [0, 4, -2, 2, 6, -4]
         print(f"回転の補正を {len(tries)} 通り試します（最大 {len(tries)} 回分使います）")
