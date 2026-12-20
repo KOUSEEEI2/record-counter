@@ -232,7 +232,7 @@ def float_frames(cover, n, badge=None, dim=1.0):
             top = int(cy + max(hl, hr)) + 6
             fade = Image.new("L", (SIZE, SIZE), 0)
             for y in range(top, SIZE):
-                ImageDraw.Draw(fade).line((0, y, SIZE, y), fill=max(0, int(60 * (1 - (y - top) / 34))))
+                ImageDraw.Draw(fade).line((0, y, SIZE, y), fill=max(0, int(50 * (1 - (y - top) / 24))))
             refl.putalpha(Image.fromarray((np.asarray(refl.getchannel("A"), np.uint16)
                                            * np.asarray(fade, np.uint16) // 255).astype(np.uint8)))
             img = Image.alpha_composite(img, refl)
