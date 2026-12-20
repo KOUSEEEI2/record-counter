@@ -11,6 +11,8 @@
   python3 counter.py status   登録レコードと回数を表示
   python3 counter.py sync     いますぐクラウドへ同期
   python3 counter.py test-audd  12秒録音して AudD で曲名が分かるか試す
+
+液晶（[display] enabled = yes）があれば、かけている盤のジャケットを回して映す（display.py）。
 """
 import configparser
 import io
@@ -211,6 +213,11 @@ class DB:
                            (str(uuid.uuid4()), sid, started, ended, seconds, track))
             self.c.commit()
             return self.c.execute("SELECT COUNT(*) FROM plays WHERE side_id=?", (sid,)).fetchone()[0]
+
+    def play_count(self, side_num):
+        with self.lock:
+            return self.c.execute("SELECT COUNT(*) FROM plays p JOIN sides s ON s.id=p.side_id "
+                                  "WHERE s.num=?", (side_num,)).fetchone()[0]
 
     # --- あとから名前が分かったときの修正（クラウドにも順番に反映する）
     def _op(self, method, path, body=None):
@@ -709,6 +716,13 @@ class Counter:
         self.recent = []
         self.loud_run = 0
         self.silent_run = 0
+        self.disp = start_display(cfg)
+
+    def show_side(self):
+        """液晶に今の盤を出す（回しながら、この再生が何回目になるか）"""
+        if self.sess and self.sess.side is not None:
+            _, _, label, rid, title, artist = self.db.side(self.sess.side)
+            self.disp.playing(rid, title, artist, label, self.db.play_count(self.sess.side) + 1)
 
     # 1秒ごとに呼ばれる
     def feed(self, block):
@@ -721,6 +735,7 @@ class Counter:
                 self.sess.audio = list(self.recent)
                 self.silent_run = 0
                 log("♪ 再生を検出しました")
+                self.disp.listening()
             return
         s = self.sess
         s.audio.append(block)
@@ -815,6 +830,7 @@ class Counter:
             if guess and guess != label:
                 self.db.move_side(num, rid, guess)
             log(f"未登録だった盤は {artist} / {title} でした（名前を付けました）")
+        self.show_side()
         if "mb_pending" in res:
             self.db.add_mb_pending(self.db.side(num)[3], res["title"], res["artist"], res["mb_pending"])
 
@@ -822,6 +838,7 @@ class Counter:
         self.sess.side = num
         _, _, label, _, title, artist = self.db.side(num)
         log(f"判定: {artist} / {title}  {label}面  ({why})")
+        self.show_side()
 
     def flush_pending(self, s=None):
         s = s or self.sess
@@ -863,6 +880,7 @@ class Counter:
         played = len(s.audio) - self.silence_s
         if played < self.min_play:
             log(f"■ {played}秒で止まったのでカウントしません")
+            self.disp.idle()
             return
         if s.side is None:
             title = "未登録 " + datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -871,7 +889,8 @@ class Counter:
             log("判定できませんでした → 未登録レコードとして記録（アプリで名前を付けてください）")
             self.flush_pending(s)
         n = self.db.add_play(s.side, s.started, now_iso(), played, s.track)
-        _, _, label, _, title, artist = self.db.side(s.side)
+        _, _, label, rid, title, artist = self.db.side(s.side)
+        self.disp.counted(rid, title, artist, label, n)
         log(f"■ +1  {artist} / {title}  {label}面 → {n}回目（{played // 60}分{played % 60}秒）")
 
     def run(self):
@@ -884,6 +903,20 @@ class Counter:
         log(f"待機中（機器 {dev}、しきい値 {self.thr} dB、AudD {'あり' if self.token else 'なし'}）")
         while True:
             self.feed(q.get())
+
+
+def start_display(cfg):
+    try:
+        import display
+    except Exception as e:           # Pillow などが無くてもカウントは動かす
+        if cfg.has_section("display") and cfg["display"].get("enabled", "no").strip().lower() in ("yes", "1", "true", "on"):
+            log("液晶を使えません:", e)
+
+        class Off:
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+        return Off()
+    return display.start(cfg)
 
 
 # ---------------------------------------------------------------- コマンド
