@@ -92,4 +92,21 @@ python3 display.py test
 - 色がネガのよう → `invert = no`
 - 回り方 → `style = float`（ジャケットが回る）/ `picture`（ジャケット柄のレコード盤）/ `label`
 
+### 4型の HDMI 液晶（720x720）に映す
+上に浮かせる箱（Pi 4 ＋ 4型の正方形液晶）用です。小さい液晶とは `config.ini` の `output` で切り替えます。はんだ付けと SPI の設定は要りません。
+1. 部品を入れる: `sudo apt install -y python3-pil fonts-dejavu-core`
+2. 画面に直接描くので、デスクトップは使わない設定にする（Raspberry Pi OS Lite ならそのままでよい）: `sudo raspi-config nonint do_boot_behaviour B1`
+3. ログイン待ちの文字が絵に重ならないようにして、再起動する:
+```
+sudo systemctl disable getty@tty1
+sudo sed -i '1s/$/ vt.global_cursor_default=0/' /boot/firmware/cmdline.txt
+sudo reboot
+```
+4. `config.ini` の `[display]` を `output = hdmi`、`mirror = ud`、`enabled = yes` にする
+5. 試す: `sudo systemctl stop record-counter` → `cd ~/record-counter && python3 display.py test`
+   最初に出る「画面: 720x720」を確かめる。違う大きさなら `/boot/firmware/cmdline.txt` の行末に ` video=HDMI-A-1:720x720M@60` を足して再起動（HDMI の口が USB-C から遠い方なら `HDMI-A-2`）。
+6. `sudo systemctl start record-counter`
+
+`/dev/fb0` を開けないと出たら `sudo usermod -aG video $USER` のあと再起動。
+
 液晶なしで見た目を確かめる: `python3 display.py preview 画像.jpg out.gif`
