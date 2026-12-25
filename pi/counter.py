@@ -11,6 +11,7 @@
   python3 counter.py status   登録レコードと回数を表示
   python3 counter.py sync     いますぐクラウドへ同期
   python3 counter.py cloud URL  クラウドにつなぐ（secret キーを聞いて保存し、前の記録を Pi に戻す）
+  python3 counter.py delete   いらない盤を選んで消す（Pi とクラウドの両方）
   python3 counter.py test-audd  12秒録音して AudD で曲名が分かるか試す
 
 液晶（[display] enabled = yes）があれば、かけている盤のジャケットを回して映す（display.py）。
@@ -378,6 +379,23 @@ class DB:
             self.delete_record_if_empty(rid)
             return True
 
+    def delete_record(self, rid, request_id=None):
+        """盤を面・再生・指紋ごと消す → 消した盤の名前（Pi になければ None）。クラウドは次の同期で消える"""
+        with self.lock:
+            row = self.c.execute("SELECT title FROM records WHERE id=?", (rid,)).fetchone()
+            for num, sid in self.c.execute("SELECT num, id FROM sides WHERE record_id=?", (rid,)).fetchall():
+                self.c.execute("DELETE FROM fp WHERE side=?", (num,))
+                self.c.execute("DELETE FROM plays WHERE side_id=?", (sid,))
+            self.c.execute("DELETE FROM sides WHERE record_id=?", (rid,))
+            for table in ("mb_pending", "audd_fail", "restored"):
+                self.c.execute(f"DELETE FROM {table} WHERE record_id=?", (rid,))
+            self.c.execute("DELETE FROM records WHERE id=?", (rid,))
+            self._op("DELETE", f"records?id=eq.{rid}")           # 面と再生もいっしょに消える
+            if request_id:
+                self._op("PATCH", f"deletions?id=eq.{request_id}", {"done_at": now_iso()})
+            self.c.commit()
+        return row[0] if row else None
+
     def delete_record_if_empty(self, rid):
         with self.lock:
             if self.c.execute("SELECT COUNT(*) FROM sides WHERE record_id=?", (rid,)).fetchone()[0]:
@@ -656,6 +674,19 @@ def supabase_post(url, key, table, rows):
                  prefer="resolution=ignore-duplicates,return=minimal")
 
 
+def apply_deletions(db, url, key):
+    """アプリで「消す」を押した盤を Pi からも消す"""
+    try:
+        asked = supabase_get(url, key, "deletions?select=id,record_id&done_at=is.null&order=created_at")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:            # delete.sql をまだ実行していない
+            return
+        raise
+    for d in asked:
+        title = db.delete_record(d["record_id"], d["id"])
+        log(f"アプリで消した盤を消しました: {title or '（Pi にはない盤）'}")
+
+
 SYNC_LOCK = threading.Lock()
 
 
@@ -671,6 +702,7 @@ def _sync_once(db, cfg):
     try:
         if db.needs_restore():       # 送る前に戻す（先に送ると、同じ盤がクラウドで二重になる）
             restore_from_cloud(db, url, key)
+        apply_deletions(db, url, key)
         recs = db.rows("SELECT id,title,artist,source,created_at FROM records WHERE synced=0")
         if recs:
             supabase_post(url, key, "records", [dict(zip(
@@ -863,6 +895,7 @@ class Session:
         self.api_tries = 0
         self.api_last = -1e9
         self.resolve = False     # 未登録の盤に AudD で名前を付け直す
+        self.gone = False        # 聴いている途中でこの盤が消された
 
 
 class Counter:
@@ -915,8 +948,20 @@ class Counter:
         if len(s.audio) - s.analyzed >= self.win:
             self.analyze()
 
+    def is_gone(self):
+        """聴いている途中で盤が消されたら、針を上げるまで何もしない（また未登録として覚え直さない）"""
+        s = self.sess
+        if not s.gone and s.side is not None and self.db.side(s.side) is None:
+            s.gone = True
+            log("この盤は消されたので、この再生は数えません")
+            self.disp.idle()
+        return s.gone
+
     def analyze(self):
         s = self.sess
+        if self.is_gone():
+            s.analyzed = len(s.audio)
+            return
         t0_sec = s.analyzed
         chunk = np.concatenate(s.audio[t0_sec:t0_sec + self.win])
         s.analyzed += self.win
@@ -948,6 +993,8 @@ class Counter:
         else:
             if s.resolve:
                 self.try_resolve(chunk)
+                if s.gone:
+                    return
             if side == s.side and score >= MATCH_STRONG:
                 return                                    # 学習済みの部分
             self.db.add_fp(s.side, hashes, t0)            # まだ知らない部分を覚える
@@ -971,6 +1018,8 @@ class Counter:
         s.api_last = elapsed
         log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
         res = audd_recognize(self.token, speed_fix(chunk[-SR * 12:], self.speed_pct))
+        if self.is_gone():                 # 問い合わせている間に消された
+            return
         rid = self.db.side(s.side)[3]
         if not res:
             self.db.add_fail(rid)
@@ -1050,9 +1099,12 @@ class Counter:
 
     def end_session(self):
         s = self.sess
+        gone = self.is_gone()
         self.sess = None
         self.loud_run = 0
         self.recent = []
+        if gone:
+            return
         played = len(s.audio) - self.silence_s
         if played < self.min_play:
             log(f"■ {played}秒で止まったのでカウントしません")
@@ -1203,6 +1255,32 @@ def cmd_cloud(cfg):
           + ("→ そろっています" if cloud == mine else "→ 数が違います。この画面を Claude に見せてください"))
 
 
+def cmd_delete(cfg):
+    db = DB(cfg["storage"]["db"])
+    rows = db.rows("""
+      SELECT r.id, r.artist, r.title, COUNT(p.id), MAX(p.started_at)
+      FROM records r LEFT JOIN sides s ON s.record_id=r.id LEFT JOIN plays p ON p.side_id=s.id
+      GROUP BY r.id ORDER BY r.title LIKE '未登録%' DESC, MAX(p.started_at) DESC""")
+    if not rows:
+        sys.exit("まだ記録がありません")
+    name = lambda r: f"{r[1]} / {r[2]}" if r[1] else r[2]
+    for i, r in enumerate(rows, 1):
+        last = datetime.fromisoformat(r[4]).astimezone().strftime("%Y-%m-%d %H:%M") if r[4] else "-"
+        print(f"{i:3d}: {name(r)}   {r[3]}回   最後: {last}")
+    n = input("消す盤の番号（やめるなら Enter だけ）: ").strip()
+    if not n.isdecimal() or not 1 <= int(n) <= len(rows):
+        sys.exit("何も消していません")
+    r = rows[int(n) - 1]
+    print(f"「{name(r)}」と {r[3]}回分の記録を、Pi とクラウドの両方から消します。元に戻せません。")
+    if input("消してよければ y、やめるなら Enter: ").strip().lower() != "y":
+        sys.exit("何も消していません")
+    db.delete_record(r[0])
+    print("Pi から消しました")
+    if cfg["supabase"]["key"].strip():
+        print("クラウドからも消しました" if sync_once(db, cfg)
+              else "クラウドにはつながりませんでした。カウンターが動いていれば、あとで自動で消えます")
+
+
 def cmd_status(cfg):
     db = DB(cfg["storage"]["db"])
     rows = db.rows("""
@@ -1244,6 +1322,8 @@ def main():
         cmd_test_audd(cfg)
     elif cmd == "cloud":
         cmd_cloud(cfg)
+    elif cmd == "delete":
+        cmd_delete(cfg)
     elif cmd == "sync":
         db = DB(cfg["storage"]["db"])
         print("同期しました" if sync_once(db, cfg) else "同期できませんでした（config.ini の supabase を確認）")

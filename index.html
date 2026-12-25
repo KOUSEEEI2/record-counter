@@ -128,6 +128,7 @@ dialog input{width:100%}
     <div class="sideRow num" id="nowS"></div>
     <div class="btns">
       <button class="play" id="editBtn">名前を付ける・直す</button>
+      <button class="ghost" id="delBtn">この盤を消す</button>
       <button class="ghost" id="reload">更新</button>
       <button class="ghost" id="piBtn">Pi の電源</button>
       <button class="ghost" id="logout">ログアウト</button>
@@ -179,6 +180,17 @@ dialog input{width:100%}
       </span>
     </div>
   </form>
+</dialog>
+
+<dialog id="delDlg" aria-labelledby="delH">
+  <h3 id="delH">この盤を消しますか？</h3>
+  <p id="delName" style="font-weight:700;margin:0 0 4px;overflow-wrap:anywhere"></p>
+  <p class="note" id="delInfo" style="color:var(--mut)"></p>
+  <p class="note" id="delErr" style="color:var(--acc)"></p>
+  <div class="dact">
+    <button type="button" class="cancel" id="delCancel" autofocus>やめる</button>
+    <button type="button" class="play" id="delOk">消す</button>
+  </div>
 </dialog>
 
 <dialog id="piDlg">
@@ -241,7 +253,10 @@ async function load(){
   if(!auth){show(false);return}
   show(true);$('mode').textContent='読み込み中…';
   try{
-    const [R,S,P]=await Promise.all([api('records?select=*'),api('sides?select=*'),api('plays?select=id,side_id,started_at,seconds,track&order=started_at.desc&limit=5000')]);
+    // 消すように頼んだ盤は、Pi が消し終わるまで隠しておく（delete.sql が未実行なら 404）
+    const asked=api('deletions?select=record_id&done_at=is.null').catch(e=>{if(/^404/.test(e.message))return [];throw e});
+    const [D,R0,S,P]=await Promise.all([asked,api('records?select=*'),api('sides?select=*'),api('plays?select=id,side_id,started_at,seconds,track&order=started_at.desc&limit=5000')]);
+    const gone=new Set(D.map(d=>d.record_id)),R=R0.filter(r=>!gone.has(r.id));
     const bySide={};S.forEach(s=>bySide[s.id]=s);
     recs=R.map(r=>({...r,hue:hueOf(r.id),sides:S.filter(s=>s.record_id===r.id).sort((a,b)=>(a.label||'').localeCompare(b.label||'')),log:[]}));
     const byRec={};recs.forEach(r=>byRec[r.id]=r);
@@ -279,7 +294,7 @@ function render(){
   $('nowLbl').textContent=r&&isUnk(r)?'未登録のレコードです。名前を付けてください':'選択中のレコード';
   $('nowN').innerHTML=`${r?r.n:0}<span>回</span>`;
   $('nowS').innerHTML=r?r.sides.map(s=>`<div class="sidePill"><span>${esc(s.label)}面</span><b>${s.n}</b></div>`).join('')+`<div class="sidePill" style="background:none"><span>最後に聴いた</span><b style="font-size:18px;margin-top:8px">${ago(r.last)}</b></div>`:'';
-  $('editBtn').disabled=!r;
+  $('editBtn').disabled=$('delBtn').disabled=!r;
   const tot=recs.reduce((s,x)=>s+x.n,0),m0=new Date();m0.setDate(1);m0.setHours(0,0,0,0);
   const mon=recs.reduce((s,x)=>s+x.log.filter(l=>l.t>=m0.getTime()).length,0);
   $('sTot').textContent=tot;$('sMon').textContent=mon;$('sCnt').textContent=recs.length;
@@ -311,6 +326,19 @@ $('form').onsubmit=async e=>{e.preventDefault();const r=editing;if(!r)return;
     $('dlg').close();load();
   }catch(err){$('dErr').textContent=err.message==='login'?'ログインが切れました。閉じてログインし直してください':'保存できませんでした: '+err.message}
 };
+let deleting=null;
+$('delBtn').onclick=()=>{const r=recs.find(x=>x.id===sel);if(!r)return;deleting=r;
+  $('delName').textContent=(r.artist?r.artist+' / ':'')+(r.title||'（名前なし）');
+  $('delInfo').textContent=`${r.n}回分の記録と、Pi が覚えた音もいっしょに消えます。元に戻せません。`;
+  $('delErr').textContent='';$('delOk').disabled=false;$('delDlg').showModal()};
+$('delCancel').onclick=()=>$('delDlg').close();
+$('delOk').onclick=async()=>{const r=deleting;if(!r)return;$('delOk').disabled=true;$('delErr').textContent='';
+  try{
+    await api('deletions',{method:'POST',body:JSON.stringify({record_id:r.id}),headers:{Prefer:'return=minimal'}});
+    $('delDlg').close();await load();
+  }catch(e){$('delOk').disabled=false;
+    $('delErr').textContent=e.message==='login'?'ログインが切れました。閉じてログインし直してください':/^404/.test(e.message)?'消す準備がまだです（Supabase で delete.sql を実行してください）':'消せませんでした: '+e.message}
+};
 async function piStatus(){
   try{
     const [st]=await api('device_status?select=last_seen,info&id=eq.pi');
@@ -329,7 +357,7 @@ $('piDlg').querySelectorAll('[data-cmd]').forEach(b=>b.onclick=async()=>{
   }catch(e){$('piErr').textContent='送れませんでした: '+e.message}
 });
 load();
-setInterval(()=>{if(auth&&!document.hidden&&!$('dlg').open)load()},60000);
+setInterval(()=>{if(auth&&!document.hidden&&!$('dlg').open&&!$('delDlg').open)load()},60000);
 }
 </script>
 </body>
