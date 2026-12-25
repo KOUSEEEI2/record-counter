@@ -12,6 +12,7 @@ counter.py が自動で使います（config.ini の [display] enabled = yes の
 ジャケット画像:
   1. covers/manual/ に「アルバム名.jpg」（または「アーティスト - アルバム名.jpg」）を
      置けば、それを優先して使う（自分で撮った写真など）。png も可。
+     名前は文字と数字だけで比べるので、記号は省いてよい（例: Whats the Story Morning Glory.jpg）。
   2. なければ MusicBrainz + Cover Art Archive（無料・登録不要）から自動で取ってきて
      covers/ に保存する。見つからない盤は数日おきに調べ直す。
 
@@ -356,8 +357,11 @@ class GifSink:
 
 # ---------------------------------------------------------------- ジャケット画像
 def _norm(s):
-    s = (s or "").lower().replace("’", "'").replace("‘", "'")
-    return re.sub(r"[\s\\/:*?\"<>|]+", " ", s).strip()
+    """文字と数字だけで比べる（かっこ・記号・空白・全角半角の違いは無視）。
+    ファイル名に使えない ? や : があっても、名前の頭の ( が抜けていても同じ盤とみなす"""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return "".join(ch for ch in s if ch.isalnum())
 
 
 class Covers:
@@ -366,7 +370,7 @@ class Covers:
         os.makedirs(os.path.join(COVERS, "manual"), exist_ok=True)
 
     def manual(self, title, artist):
-        want = {_norm(title), _norm(f"{artist} - {title}")}
+        want = {_norm(title), _norm(f"{artist} - {title}")} - {""}
         d = os.path.join(COVERS, "manual")
         for f in sorted(os.listdir(d)):
             base, ext = os.path.splitext(f)
