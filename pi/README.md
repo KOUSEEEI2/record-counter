@@ -57,7 +57,18 @@ sudo systemctl start record-counter
 未登録の盤も、次にかけたときに AudD で調べて名前を付けます（同じアルバムの別の面ならまとめます）。
 
 ## Supabase（スマホで見る）
-supabase.sql を SQL Editor で実行し、config.ini の `[supabase]` に URL と secret キー。
+supabase.sql を SQL Editor で実行し、Pi で（URL は自分のもの）:
+```
+cd ~/record-counter
+python3 counter.py cloud https://xxxx.supabase.co
+```
+secret キーを聞かれるので貼って Enter（画面には出ません）。Pi の config.ini にだけ保存します。
+終わったら `sudo systemctl restart record-counter`。
+
+### SDカードを書き直したとき
+上と同じコマンドで、クラウドにある盤・面・回数が Pi に戻ります。つなぐ前に Pi で数えていた分も、同じ盤にまとめます。
+指紋（音の記憶）はクラウドにないので、次にかけたとき AudD で曲を調べ、前の盤に数え足しながら覚え直します。
+AudD で分からず「未登録」になった盤は、アプリで前と同じ名前・アーティスト・面にすると、前の盤にまとまります。
 
 ## 欲しいレコードの最安値（prices.py）
 1. Supabase の SQL Editor に `wishlist.sql` を貼って Run。
