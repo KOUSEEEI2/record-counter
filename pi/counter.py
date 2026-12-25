@@ -10,9 +10,14 @@
   python3 counter.py run      カウンターを動かす（普段は systemd が起動）
   python3 counter.py status   登録レコードと回数を表示
   python3 counter.py sync     いますぐクラウドへ同期
+  python3 counter.py cloud URL  クラウドにつなぐ（secret キーを聞いて保存し、前の記録を Pi に戻す）
+  python3 counter.py delete   いらない盤を選んで消す（Pi とクラウドの両方）
   python3 counter.py test-audd  12秒録音して AudD で曲名が分かるか試す
+
+液晶（[display] enabled = yes）があれば、かけている盤のジャケットを回して映す（display.py）。
 """
 import configparser
+import getpass
 import io
 import json
 import os
@@ -50,6 +55,11 @@ def log(*a):
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def norm(x):
+    """名前をくらべるときに、大文字小文字・空白・アポストロフィの違いを無視する"""
+    return " ".join((x or "").lower().replace("’", "'").replace("‘", "'").split())
 
 
 # ---------------------------------------------------------------- 設定
@@ -125,7 +135,7 @@ def fingerprint(samples):
 class DB:
     def __init__(self, path):
         self.c = sqlite3.connect(path, check_same_thread=False)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.c.executescript("""
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS records(
@@ -144,6 +154,9 @@ class DB:
         CREATE TABLE IF NOT EXISTS audd_fail(record_id TEXT PRIMARY KEY, n INTEGER);
         CREATE TABLE IF NOT EXISTS ops(
           n INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, path TEXT, body TEXT);
+        CREATE TABLE IF NOT EXISTS restored(record_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+        CREATE INDEX IF NOT EXISTS fp_side ON fp(side);
         """)
 
     def match(self, hashes):
@@ -173,13 +186,38 @@ class DB:
                 "SELECT s.num, s.id, s.label, r.id, r.title, r.artist FROM sides s "
                 "JOIN records r ON r.id = s.record_id WHERE s.num=?", (num,)).fetchone()
 
-    def find_record(self, title, artist):
-        norm = lambda x: " ".join((x or "").lower().replace("’", "'").replace("‘", "'").split())
+    def find_record(self, title, artist, exclude=None):
+        """同じ名前の盤。いくつもあれば再生の多い方"""
         with self.lock:
-            for rid, t, a in self.c.execute("SELECT id, title, artist FROM records"):
-                if norm(t) == norm(title) and norm(a) == norm(artist):
+            for rid, t, a in self.c.execute(
+                    "SELECT r.id, r.title, r.artist FROM records r LEFT JOIN sides s ON s.record_id=r.id "
+                    "LEFT JOIN plays p ON p.side_id=s.id GROUP BY r.id ORDER BY COUNT(p.id) DESC, r.created_at"):
+                if rid != exclude and norm(t) == norm(title) and norm(a) == norm(artist):
                     return (rid,)
         return None
+
+    # --- クラウドから戻した面は、回数はあるが指紋がない（まだ音を覚えていない）
+    def unlearned_sides(self, record_id):
+        """→ まだ音を覚えていない面 [(num, label)]。しばらく聴いていない順"""
+        with self.lock:
+            return self.c.execute(
+                "SELECT s.num, s.label FROM sides s WHERE s.record_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM fp WHERE fp.side=s.num) "
+                "ORDER BY COALESCE((SELECT MAX(started_at) FROM plays p WHERE p.side_id=s.id), ''), s.label",
+                (record_id,)).fetchall()
+
+    def unlearned_by_track(self, track, artist, record_id=None):
+        """前に同じ曲で判定した、まだ音を覚えていない面 → (num, record_id) か None。
+        アプリでアルバム名を変えた盤も、曲名から見つけられる"""
+        if not norm(track):
+            return None
+        with self.lock:
+            hits = {(num, rid) for num, rid, a, t in self.c.execute(
+                "SELECT s.num, r.id, r.artist, p.track FROM plays p JOIN sides s ON s.id=p.side_id "
+                "JOIN records r ON r.id=s.record_id WHERE p.track<>'' "
+                "AND NOT EXISTS (SELECT 1 FROM fp WHERE fp.side=s.num)")
+                if norm(t) == norm(track) and norm(a) == norm(artist) and record_id in (None, rid)}
+        return hits.pop() if len(hits) == 1 else None      # 候補がいくつもあるなら決めつけない
 
     def create_record(self, title, artist, source):
         rid = str(uuid.uuid4())
@@ -212,6 +250,11 @@ class DB:
             self.c.commit()
             return self.c.execute("SELECT COUNT(*) FROM plays WHERE side_id=?", (sid,)).fetchone()[0]
 
+    def play_count(self, side_num):
+        with self.lock:
+            return self.c.execute("SELECT COUNT(*) FROM plays p JOIN sides s ON s.id=p.side_id "
+                                  "WHERE s.num=?", (side_num,)).fetchone()[0]
+
     # --- あとから名前が分かったときの修正（クラウドにも順番に反映する）
     def _op(self, method, path, body=None):
         self.c.execute("INSERT INTO ops(method,path,body) VALUES(?,?,?)",
@@ -233,6 +276,126 @@ class DB:
             self._op("PATCH", f"sides?id=eq.{sid}", {"record_id": rid, "label": label})
             self.c.commit()
 
+    def join_side(self, num, rid, want, track="", artist=""):
+        """面 num を盤 rid に入れる → 付いた面の名前。
+        rid 側の同じ面がまだ音を覚えていなければ（クラウドから戻した面）、新しい面を作らず回数を足す"""
+        with self.lock:
+            old_id, old_rid = self.c.execute("SELECT id, record_id FROM sides WHERE num=?", (num,)).fetchone()
+            target = None
+            if not self.is_restored(old_rid):
+                hit = self.unlearned_by_track(track, artist, rid)
+                free = self.unlearned_sides(rid)
+                if hit:
+                    target = hit[0]
+                elif want:
+                    target = next((n for n, lab in free if lab == want), None)
+                elif free:
+                    target = free[0][0]
+            if target is None:
+                used = {lab for _, lab, _ in self.sides_of(rid)}
+                new = want if want and want not in used else next(
+                    (x for x in "ABCDEFGH" if x not in used), want or "A")
+                self.move_side(num, rid, new)
+                return new
+            new_id, label, created, synced = self.c.execute(
+                "SELECT id, label, created_at, synced FROM sides WHERE num=?", (target,)).fetchone()
+            # 番号 num は残す（指紋と、いま再生中の面がこの番号を指しているため）
+            self.c.execute("DELETE FROM sides WHERE num=?", (target,))
+            self.c.execute("UPDATE sides SET id=?, record_id=?, label=?, created_at=?, synced=? WHERE num=?",
+                           (new_id, rid, label, created, synced, num))
+            self.c.execute("UPDATE plays SET side_id=? WHERE side_id=?", (new_id, old_id))
+            # クラウドでは面を消すと再生も消えるので、必ず再生を移してから消す
+            self._op("PATCH", f"plays?side_id=eq.{old_id}", {"side_id": new_id})
+            self._op("DELETE", f"sides?id=eq.{old_id}")
+            self.c.commit()
+            return label
+
+    def is_restored(self, rid):
+        with self.lock:
+            return bool(self.c.execute("SELECT 1 FROM restored WHERE record_id=?", (rid,)).fetchone())
+
+    def join_record(self, rid, other, track="", artist=""):
+        """盤 rid の面を全部、盤 other に入れて、空になった rid を消す"""
+        with self.lock:
+            for num, label, _ in self.sides_of(rid):
+                self.join_side(num, other, label, track, artist)
+            self.delete_record_if_empty(rid)
+
+    def needs_restore(self):
+        return not self.rows("SELECT 1 FROM meta WHERE k='restored_at'")
+
+    def restore(self, records, sides, plays):
+        """クラウドの記録を Pi に入れ、先に Pi で数えていた分を同じ盤・同じ面にまとめる"""
+        with self.lock:
+            local = [r[0] for r in self.c.execute("SELECT id FROM records")]
+            path = self.c.execute("PRAGMA database_list").fetchone()[2] + ".before-restore"
+            if local and not os.path.exists(path):      # 念のため、まとめる前の控えを残す
+                bak = sqlite3.connect(path)
+                self.c.backup(bak)
+                bak.close()
+            have = set(local)
+            self.c.executemany(
+                "INSERT OR IGNORE INTO records(id,title,artist,source,created_at,synced) VALUES(?,?,?,?,?,1)",
+                [(r["id"], r["title"] or "", r["artist"] or "", r["source"], r["created_at"]) for r in records])
+            self.c.executemany("INSERT OR IGNORE INTO restored VALUES(?)",
+                               [(r["id"],) for r in records if r["id"] not in have])
+            self.c.executemany(
+                "INSERT OR IGNORE INTO sides(id,record_id,label,created_at,synced) VALUES(?,?,?,?,1)",
+                [(s["id"], s["record_id"], s["label"] or "A", s["created_at"]) for s in sides])
+            self.c.executemany(
+                "INSERT OR IGNORE INTO plays(id,side_id,started_at,ended_at,seconds,track,synced) "
+                "VALUES(?,?,?,?,?,?,1)",
+                [(p["id"], p["side_id"], p["started_at"], p["ended_at"], p["seconds"], p["track"] or "")
+                 for p in plays])
+            self.c.commit()
+            joined = sum(self.join_restored(rid) for rid in local)
+            # 「済み」は最後に付ける（途中で電源が切れたら、次にもう一度やり直す）
+            self.c.execute("INSERT INTO meta VALUES('restored_at',?)", (now_iso(),))
+            self.c.commit()
+        return len(records) - len(have & {r["id"] for r in records}), joined
+
+    def join_restored(self, rid):
+        """Pi で作った盤 rid が、クラウドから戻した盤と同じならまとめる"""
+        with self.lock:
+            row = self.c.execute("SELECT title, artist FROM records WHERE id=?", (rid,)).fetchone()
+            if not row or row[0].startswith("未登録") or self.is_restored(rid):
+                return False
+            tracks = [t[0] for t in self.c.execute(
+                "SELECT DISTINCT p.track FROM plays p JOIN sides s ON s.id=p.side_id "
+                "WHERE s.record_id=? AND p.track<>''", (rid,))]
+            other = self.find_record(row[0], row[1], exclude=rid)
+            if other and not self.is_restored(other[0]):
+                other = None
+            if not other:
+                hits = {h[1] for h in (self.unlearned_by_track(t, row[1]) for t in tracks) if h}
+                hits = {h for h in hits if self.is_restored(h)}
+                other = (hits.pop(),) if len(hits) == 1 else None
+            if not other:
+                return False
+            for num, label, _ in self.sides_of(rid):
+                t = self.c.execute("SELECT p.track FROM plays p JOIN sides s ON s.id=p.side_id "
+                                   "WHERE s.num=? AND p.track<>'' LIMIT 1", (num,)).fetchone()
+                self.join_side(num, other[0], label, t[0] if t else "", row[1])
+            self.delete_record_if_empty(rid)
+            return True
+
+    def delete_record(self, rid, request_id=None):
+        """盤を面・再生・指紋ごと消す → 消した盤の名前（Pi になければ None）。クラウドは次の同期で消える"""
+        with self.lock:
+            row = self.c.execute("SELECT title FROM records WHERE id=?", (rid,)).fetchone()
+            for num, sid in self.c.execute("SELECT num, id FROM sides WHERE record_id=?", (rid,)).fetchall():
+                self.c.execute("DELETE FROM fp WHERE side=?", (num,))
+                self.c.execute("DELETE FROM plays WHERE side_id=?", (sid,))
+            self.c.execute("DELETE FROM sides WHERE record_id=?", (rid,))
+            for table in ("mb_pending", "audd_fail", "restored"):
+                self.c.execute(f"DELETE FROM {table} WHERE record_id=?", (rid,))
+            self.c.execute("DELETE FROM records WHERE id=?", (rid,))
+            self._op("DELETE", f"records?id=eq.{rid}")           # 面と再生もいっしょに消える
+            if request_id:
+                self._op("PATCH", f"deletions?id=eq.{request_id}", {"done_at": now_iso()})
+            self.c.commit()
+        return row[0] if row else None
+
     def delete_record_if_empty(self, rid):
         with self.lock:
             if self.c.execute("SELECT COUNT(*) FROM sides WHERE record_id=?", (rid,)).fetchone()[0]:
@@ -252,14 +415,7 @@ class DB:
         """仮の名前（AudD のアルバム名）を、元のアルバム名に直す。同じアルバムがあればまとめる"""
         other = self.find_record(album, artist)
         if other and other[0] != rid:
-            with self.lock:
-                used = {r[0] for r in self.c.execute("SELECT label FROM sides WHERE record_id=?", (other[0],))}
-                mine = self.c.execute("SELECT num, label FROM sides WHERE record_id=?", (rid,)).fetchall()
-            for num, label in mine:
-                new = label if label not in used else next((x for x in "ABCDEFGH" if x not in used), label)
-                used.add(new)
-                self.move_side(num, other[0], new)
-            self.delete_record_if_empty(rid)
+            self.join_record(rid, other[0])
             return "merged"
         with self.lock:
             cur = self.c.execute("SELECT title FROM records WHERE id=?", (rid,)).fetchone()
@@ -491,16 +647,62 @@ def supabase_get(url, key, path):
         return json.load(r)
 
 
+def supabase_all(url, key, table, columns):
+    """表の全部の行（1回に返る行数に上限があるので、空になるまで続きを取る）"""
+    rows = []
+    while True:
+        page = supabase_get(url, key, f"{table}?select={columns}&order=id&limit=1000&offset={len(rows)}")
+        if not page:
+            return rows
+        rows += page
+
+
+def restore_from_cloud(db, url, key):
+    """SDカードを書き直したあとなど、クラウドにある前の記録を Pi に戻す（クラウドは読むだけ）"""
+    plays = supabase_all(url, key, "plays", "id,side_id,started_at,ended_at,seconds,track")
+    sides = supabase_all(url, key, "sides", "id,record_id,label,created_at")
+    records = supabase_all(url, key, "records", "id,title,artist,source,created_at")
+    n, joined = db.restore(records, sides, plays)
+    if n:
+        log(f"クラウドの記録を Pi に戻しました（レコード{n}枚）")
+    if joined:
+        log(f"Pi で先に数えていた{joined}枚を、前の記録の同じ盤にまとめました")
+
+
 def supabase_post(url, key, table, rows):
     supabase_req(url, key, "POST", f"{table}?on_conflict=id", rows,
                  prefer="resolution=ignore-duplicates,return=minimal")
 
 
+def apply_deletions(db, url, key):
+    """アプリで「消す」を押した盤を Pi からも消す"""
+    try:
+        asked = supabase_get(url, key, "deletions?select=id,record_id&done_at=is.null&order=created_at")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:            # delete.sql をまだ実行していない
+            return
+        raise
+    for d in asked:
+        title = db.delete_record(d["record_id"], d["id"])
+        log(f"アプリで消した盤を消しました: {title or '（Pi にはない盤）'}")
+
+
+SYNC_LOCK = threading.Lock()
+
+
 def sync_once(db, cfg):
+    with SYNC_LOCK:
+        return _sync_once(db, cfg)
+
+
+def _sync_once(db, cfg):
     url, key = cfg["supabase"]["url"].strip(), cfg["supabase"]["key"].strip()
     if not url or not key:
         return False
     try:
+        if db.needs_restore():       # 送る前に戻す（先に送ると、同じ盤がクラウドで二重になる）
+            restore_from_cloud(db, url, key)
+        apply_deletions(db, url, key)
         recs = db.rows("SELECT id,title,artist,source,created_at FROM records WHERE synced=0")
         if recs:
             supabase_post(url, key, "records", [dict(zip(
@@ -521,6 +723,7 @@ def sync_once(db, cfg):
             supabase_req(url, key, method, path, body)
             db.done_op(n)
         # アプリで付けた名前・面の名前を Pi 側にも合わせる（クラウドの名前が正）
+        named = []
         names = {r[0]: (r[1], r[2]) for r in db.rows("SELECT id, title, artist FROM records")}
         for r in supabase_get(url, key, "records?select=id,title,artist"):
             cur = names.get(r["id"])
@@ -531,12 +734,17 @@ def sync_once(db, cfg):
                                  "THEN 'manual' ELSE source END WHERE id=?", (new[0], new[1], r["id"]))
                     db.c.commit()
                 log(f"アプリで付けた名前を反映: {cur[0]} → {new[0]}")
+                if cur[0].startswith("未登録"):
+                    named.append(r["id"])
         labels = {r[0]: r[1] for r in db.rows("SELECT id, label FROM sides")}
         for r in supabase_get(url, key, "sides?select=id,label"):
             if r["id"] in labels and r.get("label") and labels[r["id"]] != r["label"]:
                 with db.lock:
                     db.c.execute("UPDATE sides SET label=? WHERE id=?", (r["label"], r["id"]))
                     db.c.commit()
+        for rid in named:            # 名前を付けたら、クラウドから戻した盤と同じだった
+            if db.join_restored(rid):
+                log("前の記録の同じ盤にまとめました")
         if recs or sides or plays or ops:
             log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
         return True
@@ -687,6 +895,7 @@ class Session:
         self.api_tries = 0
         self.api_last = -1e9
         self.resolve = False     # 未登録の盤に AudD で名前を付け直す
+        self.gone = False        # 聴いている途中でこの盤が消された
 
 
 class Counter:
@@ -709,6 +918,13 @@ class Counter:
         self.recent = []
         self.loud_run = 0
         self.silent_run = 0
+        self.disp = start_display(cfg)
+
+    def show_side(self):
+        """液晶に今の盤を出す（回しながら、この再生が何回目になるか）"""
+        if self.sess and self.sess.side is not None:
+            _, _, label, rid, title, artist = self.db.side(self.sess.side)
+            self.disp.playing(rid, title, artist, label, self.db.play_count(self.sess.side) + 1)
 
     # 1秒ごとに呼ばれる
     def feed(self, block):
@@ -721,6 +937,7 @@ class Counter:
                 self.sess.audio = list(self.recent)
                 self.silent_run = 0
                 log("♪ 再生を検出しました")
+                self.disp.listening()
             return
         s = self.sess
         s.audio.append(block)
@@ -731,8 +948,20 @@ class Counter:
         if len(s.audio) - s.analyzed >= self.win:
             self.analyze()
 
+    def is_gone(self):
+        """聴いている途中で盤が消されたら、針を上げるまで何もしない（また未登録として覚え直さない）"""
+        s = self.sess
+        if not s.gone and s.side is not None and self.db.side(s.side) is None:
+            s.gone = True
+            log("この盤は消されたので、この再生は数えません")
+            self.disp.idle()
+        return s.gone
+
     def analyze(self):
         s = self.sess
+        if self.is_gone():
+            s.analyzed = len(s.audio)
+            return
         t0_sec = s.analyzed
         chunk = np.concatenate(s.audio[t0_sec:t0_sec + self.win])
         s.analyzed += self.win
@@ -764,6 +993,8 @@ class Counter:
         else:
             if s.resolve:
                 self.try_resolve(chunk)
+                if s.gone:
+                    return
             if side == s.side and score >= MATCH_STRONG:
                 return                                    # 学習済みの部分
             self.db.add_fp(s.side, hashes, t0)            # まだ知らない部分を覚える
@@ -787,6 +1018,8 @@ class Counter:
         s.api_last = elapsed
         log(f"未登録の盤なので AudD で調べます（{s.api_tries}回目）")
         res = audd_recognize(self.token, speed_fix(chunk[-SR * 12:], self.speed_pct))
+        if self.is_gone():                 # 問い合わせている間に消された
+            return
         rid = self.db.side(s.side)[3]
         if not res:
             self.db.add_fail(rid)
@@ -803,25 +1036,29 @@ class Counter:
         title, artist = res["album"], res["artist"]
         guess = self.guess_label(res)
         other = self.db.find_record(title, artist)
-        if other and other[0] != rid:
-            used = {lab for _, lab, _ in self.db.sides_of(other[0])}
-            new = guess if guess and guess not in used else next(
-                (x for x in "ABCD" if x not in used), "A")
-            self.db.move_side(num, other[0], new)
+        if not other:
+            hit = self.db.unlearned_by_track(res["title"], artist)
+            other = (hit[1],) if hit else None
+        joined = bool(other) and other[0] != rid
+        if joined:
+            new = self.db.join_side(num, other[0], guess, res["title"], artist)
             self.db.delete_record_if_empty(rid)
+            _, _, _, _, title, artist = self.db.side(num)
             log(f"未登録だった面は {artist} / {title} の {new}面 でした（まとめました）")
         else:
             self.db.rename_record(rid, title, artist)
             if guess and guess != label:
                 self.db.move_side(num, rid, guess)
             log(f"未登録だった盤は {artist} / {title} でした（名前を付けました）")
-        if "mb_pending" in res:
+        self.show_side()
+        if "mb_pending" in res and not joined:       # 前からある盤の名前は変えない
             self.db.add_mb_pending(self.db.side(num)[3], res["title"], res["artist"], res["mb_pending"])
 
     def set_side(self, num, why):
         self.sess.side = num
         _, _, label, _, title, artist = self.db.side(num)
         log(f"判定: {artist} / {title}  {label}面  ({why})")
+        self.show_side()
 
     def flush_pending(self, s=None):
         s = s or self.sess
@@ -834,7 +1071,10 @@ class Counter:
         self.sess.track = res["title"]
         guess = self.guess_label(res)
         row = self.db.find_record(title, artist)
-        if row is None:
+        hit = self.db.unlearned_by_track(res["title"], artist, row[0] if row else None)
+        if hit:
+            num = hit[0]                 # 前にも同じ曲で判定した面
+        elif row is None:
             rid = self.db.create_record(title, artist, "audd")
             num = self.db.create_side(rid, guess or "A")
         else:
@@ -845,6 +1085,8 @@ class Counter:
                 num = labels[guess]
             elif guess:
                 num = self.db.create_side(rid, guess)
+            elif self.db.unlearned_sides(rid):
+                num = self.db.unlearned_sides(rid)[0][0]
             elif len(sides) == 1:
                 num = self.db.create_side(rid, "B" if sides[0][1] == "A" else "A")
             else:
@@ -852,17 +1094,21 @@ class Counter:
                 num = sorted(sides, key=lambda x: x[2] or "")[0][0]
         self.set_side(num, f"AudD: {res['title']}")
         self.flush_pending()
-        if "mb_pending" in res:
+        if "mb_pending" in res and not row and not hit:     # 前からある盤の名前は変えない
             self.db.add_mb_pending(self.db.side(num)[3], res["title"], res["artist"], res["mb_pending"])
 
     def end_session(self):
         s = self.sess
+        gone = self.is_gone()
         self.sess = None
         self.loud_run = 0
         self.recent = []
+        if gone:
+            return
         played = len(s.audio) - self.silence_s
         if played < self.min_play:
             log(f"■ {played}秒で止まったのでカウントしません")
+            self.disp.idle()
             return
         if s.side is None:
             title = "未登録 " + datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -871,7 +1117,8 @@ class Counter:
             log("判定できませんでした → 未登録レコードとして記録（アプリで名前を付けてください）")
             self.flush_pending(s)
         n = self.db.add_play(s.side, s.started, now_iso(), played, s.track)
-        _, _, label, _, title, artist = self.db.side(s.side)
+        _, _, label, rid, title, artist = self.db.side(s.side)
+        self.disp.counted(rid, title, artist, label, n)
         log(f"■ +1  {artist} / {title}  {label}面 → {n}回目（{played // 60}分{played % 60}秒）")
 
     def run(self):
@@ -884,6 +1131,20 @@ class Counter:
         log(f"待機中（機器 {dev}、しきい値 {self.thr} dB、AudD {'あり' if self.token else 'なし'}）")
         while True:
             self.feed(q.get())
+
+
+def start_display(cfg):
+    try:
+        import display
+    except Exception as e:           # Pillow などが無くてもカウントは動かす
+        if cfg.has_section("display") and cfg["display"].get("enabled", "no").strip().lower() in ("yes", "1", "true", "on"):
+            log("液晶を使えません:", e)
+
+        class Off:
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+        return Off()
+    return display.start(cfg)
 
 
 # ---------------------------------------------------------------- コマンド
@@ -941,6 +1202,85 @@ def cmd_test_audd(cfg):
         print(f"補正 {pct:+g}%: 分かりませんでした")
 
 
+def save_supabase(url, key):
+    """config.ini の [supabase] の url と key だけを書きかえる（ほかの設定と説明は残す）"""
+    path = os.path.join(HERE, "config.ini")
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    todo, out, inside = {"url": url, "key": key}, [], False
+    for line in lines + ["[]"]:                   # 最後の "[]" は終わりの目印
+        if line.strip().startswith("["):
+            if inside:
+                out += [f"{k} = {v}" for k, v in todo.items()]
+                todo = {}
+            inside = line.strip() == "[supabase]"
+        name = line.split("=")[0].strip()
+        if inside and "=" in line and name in todo:
+            line = f"{name} = {todo.pop(name)}"
+        out.append(line)
+    out.pop()
+    if todo:
+        out += ["", "[supabase]"] + [f"{k} = {v}" for k, v in todo.items()]
+    tmp = path + ".new"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+
+
+def cmd_cloud(cfg):
+    url = (sys.argv[2] if len(sys.argv) > 2 else cfg["supabase"]["url"]).strip()
+    if not url.startswith("https://"):
+        sys.exit("使い方: python3 counter.py cloud https://（プロジェクト）.supabase.co")
+    print("Supabase の secret キー（sb_secret_ で始まるもの）を貼って Enter を押してください。")
+    key = getpass.getpass("secret キー（貼っても画面には出ません）: ").strip()
+    if not key.isascii() or not key.startswith(("sb_secret_", "eyJ")):
+        sys.exit("sb_secret_ で始まるキーではないようです。もう一度やり直してください（何も変えていません）")
+    try:
+        supabase_get(url, key, "records?select=id&limit=1")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"クラウドに断られました（{e.code}）。キーをコピーし直してください（何も変えていません）")
+    except Exception as e:
+        sys.exit(f"クラウドにつながりません: {e}\n"
+                 "Wi-Fi と、Supabase の画面でプロジェクトが一時停止（Paused）になっていないかを見てください（何も変えていません）")
+    save_supabase(url, key)
+    print("つながりました。キーをこの Pi の config.ini に保存しました")
+    cfg = load_config()
+    db = DB(cfg["storage"]["db"])
+    if not sync_once(db, cfg) or not sync_once(db, cfg):     # 2回目は、まとめた分をクラウドに反映
+        sys.exit("途中で止まりました。もう一度同じコマンドを実行してください（二重にはなりません）")
+    cmd_status(cfg)
+    cloud = len(supabase_all(url, key, "plays", "id"))
+    mine = db.rows("SELECT COUNT(*) FROM plays")[0][0]
+    print(f"再生の合計: クラウド {cloud} 回 / Pi {mine} 回 "
+          + ("→ そろっています" if cloud == mine else "→ 数が違います。この画面を Claude に見せてください"))
+
+
+def cmd_delete(cfg):
+    db = DB(cfg["storage"]["db"])
+    rows = db.rows("""
+      SELECT r.id, r.artist, r.title, COUNT(p.id), MAX(p.started_at)
+      FROM records r LEFT JOIN sides s ON s.record_id=r.id LEFT JOIN plays p ON p.side_id=s.id
+      GROUP BY r.id ORDER BY r.title LIKE '未登録%' DESC, MAX(p.started_at) DESC""")
+    if not rows:
+        sys.exit("まだ記録がありません")
+    name = lambda r: f"{r[1]} / {r[2]}" if r[1] else r[2]
+    for i, r in enumerate(rows, 1):
+        last = datetime.fromisoformat(r[4]).astimezone().strftime("%Y-%m-%d %H:%M") if r[4] else "-"
+        print(f"{i:3d}: {name(r)}   {r[3]}回   最後: {last}")
+    n = input("消す盤の番号（やめるなら Enter だけ）: ").strip()
+    if not n.isdecimal() or not 1 <= int(n) <= len(rows):
+        sys.exit("何も消していません")
+    r = rows[int(n) - 1]
+    print(f"「{name(r)}」と {r[3]}回分の記録を、Pi とクラウドの両方から消します。元に戻せません。")
+    if input("消してよければ y、やめるなら Enter: ").strip().lower() != "y":
+        sys.exit("何も消していません")
+    db.delete_record(r[0])
+    print("Pi から消しました")
+    if cfg["supabase"]["key"].strip():
+        print("クラウドからも消しました" if sync_once(db, cfg)
+              else "クラウドにはつながりませんでした。カウンターが動いていれば、あとで自動で消えます")
+
+
 def cmd_status(cfg):
     db = DB(cfg["storage"]["db"])
     rows = db.rows("""
@@ -980,6 +1320,10 @@ def main():
         print(musicbrainz_lookup(sys.argv[2], sys.argv[3]) or "見つかりませんでした")
     elif cmd == "test-audd":
         cmd_test_audd(cfg)
+    elif cmd == "cloud":
+        cmd_cloud(cfg)
+    elif cmd == "delete":
+        cmd_delete(cfg)
     elif cmd == "sync":
         db = DB(cfg["storage"]["db"])
         print("同期しました" if sync_once(db, cfg) else "同期できませんでした（config.ini の supabase を確認）")
