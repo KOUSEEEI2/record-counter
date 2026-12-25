@@ -11,6 +11,7 @@
   python3 counter.py status   登録レコードと回数を表示
   python3 counter.py sync     いますぐクラウドへ同期
   python3 counter.py cloud URL  クラウドにつなぐ（secret キーを聞いて保存し、前の記録を Pi に戻す）
+  python3 counter.py merge    1つの面なのに分かれてしまった記録を1つにまとめる
   python3 counter.py delete   いらない盤を選んで消す（Pi とクラウドの両方）
   python3 counter.py test-audd  12秒録音して AudD で曲名が分かるか試す
 
@@ -411,6 +412,50 @@ class DB:
             self.c.execute("UPDATE aliases SET record_id=? WHERE record_id=?", (other[0], rid))
             self.delete_record_if_empty(rid)
             return True
+
+    def merge_sides(self, dest, nums, label, max_gap=120):
+        """分かれてしまった面 nums を、面 dest（番号）にまとめる → まとめたあとの再生回数。
+        途中で切れて数えられた再生（間が max_gap 秒以内）は、つないで1回にする"""
+        with self.lock:
+            dest_id, dest_rid = self.c.execute("SELECT id, record_id FROM sides WHERE num=?", (dest,)).fetchone()
+            ids, emptied = [dest_id], set()
+            for num in nums:
+                if num == dest:
+                    continue
+                sid, rid, title, artist = self.c.execute(
+                    "SELECT s.id, r.id, r.title, r.artist FROM sides s JOIN records r ON r.id=s.record_id "
+                    "WHERE s.num=?", (num,)).fetchone()
+                ids.append(sid)
+                emptied.add(rid)
+                self.c.execute("UPDATE fp SET side=? WHERE side=?", (dest, num))
+                self.c.execute("DELETE FROM sides WHERE num=?", (num,))
+                if rid != dest_rid and not title.startswith("未登録"):
+                    self.add_alias(title, artist, dest_rid)
+            marks = ",".join("?" * len(ids))
+            plays = self.c.execute(f"SELECT id, started_at, ended_at, seconds FROM plays WHERE side_id IN ({marks}) "
+                                   "ORDER BY started_at", ids).fetchall()
+            self.c.execute(f"UPDATE plays SET side_id=? WHERE side_id IN ({marks})", [dest_id] + ids)
+            for sid in ids[1:]:             # クラウドでは面を消すと再生も消えるので、先に移す
+                self._op("PATCH", f"plays?side_id=eq.{sid}", {"side_id": dest_id})
+                self._op("DELETE", f"sides?id=eq.{sid}")
+            t = datetime.fromisoformat
+            last = None
+            for pid, start, end, sec in plays:
+                if last and (t(start) - t(last[1])).total_seconds() <= max_gap:
+                    last[1], last[2] = max(last[1], end), last[2] + (sec or 0)
+                    self.c.execute("UPDATE plays SET ended_at=?, seconds=? WHERE id=?", (last[1], last[2], last[0]))
+                    self.c.execute("DELETE FROM plays WHERE id=?", (pid,))
+                    self._op("PATCH", f"plays?id=eq.{last[0]}", {"ended_at": last[1], "seconds": last[2]})
+                    self._op("DELETE", f"plays?id=eq.{pid}")
+                else:
+                    last = [pid, end, sec or 0]
+            self.c.execute("UPDATE sides SET label=? WHERE num=?", (label, dest))
+            self._op("PATCH", f"sides?id=eq.{dest_id}", {"label": label})
+            self.c.execute("DELETE FROM mb_pending WHERE record_id=?", (dest_rid,))   # 選んだ名前を変えない
+            self.c.commit()
+            for rid in emptied - {dest_rid}:
+                self.delete_record_if_empty(rid)
+            return self.play_count(dest)
 
     def delete_record(self, rid, request_id=None):
         """盤を面・再生・指紋ごと消す → 消した盤の名前（Pi になければ None）。クラウドは次の同期で消える"""
@@ -1287,6 +1332,51 @@ def cmd_cloud(cfg):
           + ("→ そろっています" if cloud == mine else "→ 数が違います。この画面を Claude に見せてください"))
 
 
+def cmd_merge(cfg):
+    db = DB(cfg["storage"]["db"])
+    rows = db.rows("""
+      SELECT s.num, r.artist, r.title, s.label, COUNT(p.id), MAX(p.started_at), r.id
+      FROM sides s JOIN records r ON r.id=s.record_id LEFT JOIN plays p ON p.side_id=s.id
+      GROUP BY s.num ORDER BY MAX(p.started_at) DESC""")
+    if len(rows) < 2:
+        sys.exit("まとめる記録がありません")
+
+    def show(i):
+        _, artist, title, label, n, last, _ = rows[i]
+        last = datetime.fromisoformat(last).astimezone().strftime("%m/%d %H:%M") if last else "-"
+        return f"{i + 1:3d}: {artist + ' / ' if artist else ''}{title}  {label}面  {n}回  最後 {last}"
+
+    def pick(text):
+        nums = text.replace("、", " ").replace(",", " ").split()
+        if not nums or not all(x.isdecimal() and 1 <= int(x) <= len(rows) for x in nums):
+            sys.exit("何も変えていません")
+        return list(dict.fromkeys(int(x) - 1 for x in nums))
+    for i in range(len(rows)):
+        print(show(i))
+    parts = pick(input("\n同じ面なのに分かれた記録の番号を全部（例: 1 2 3。やめるなら Enter だけ）: "))
+    dest = pick(input("どの名前にまとめますか？ 番号を1つ（上で選んでいない盤でもよい）: "))[0]
+    if len(set(parts) | {dest}) < 2:
+        sys.exit("まとめる相手がありません。何も変えていません")
+    label = input(f"何面ですか？ A〜H（Enter だけなら {rows[dest][3]}）: ").strip().upper() or rows[dest][3]
+    if label not in list("ABCDEFGH"):
+        sys.exit("何も変えていません")
+    if any(r[6] == rows[dest][6] and r[3] == label and i != dest and i not in parts for i, r in enumerate(rows)):
+        sys.exit(f"その盤にはもう別の {label}面 があります。その番号も選んでやり直してください。何も変えていません")
+    print("\nこれらを")
+    for i in parts:
+        if i != dest:
+            print(show(i))
+    print(f"ここにまとめて {label}面 にします（続けて数えられた分は1回にします。元に戻せません）")
+    print(show(dest))
+    if input("よければ y、やめるなら Enter: ").strip().lower() != "y":
+        sys.exit("何も変えていません")
+    n = db.merge_sides(rows[dest][0], [rows[i][0] for i in parts], label)
+    print(f"まとめました → {rows[dest][2]} {label}面 {n}回")
+    if cfg["supabase"]["key"].strip():
+        print("クラウドにも反映しました" if sync_once(db, cfg)
+              else "クラウドにはつながりませんでした。カウンターが動いていれば、あとで自動で反映されます")
+
+
 def cmd_delete(cfg):
     db = DB(cfg["storage"]["db"])
     rows = db.rows("""
@@ -1354,6 +1444,8 @@ def main():
         cmd_test_audd(cfg)
     elif cmd == "cloud":
         cmd_cloud(cfg)
+    elif cmd == "merge":
+        cmd_merge(cfg)
     elif cmd == "delete":
         cmd_delete(cfg)
     elif cmd == "sync":
