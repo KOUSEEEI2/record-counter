@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,8 +59,9 @@ def now_iso():
 
 
 def norm(x):
-    """名前をくらべるときに、大文字小文字・空白・アポストロフィの違いを無視する"""
-    return " ".join((x or "").lower().replace("’", "'").replace("‘", "'").split())
+    """名前をくらべるときに、大文字小文字・全角半角・空白・記号の違いを無視する"""
+    x = unicodedata.normalize("NFKC", x or "").lower()
+    return "".join(c for c in x if c.isalnum()) or "".join(x.split())     # 記号だけの名前はそのまま
 
 
 # ---------------------------------------------------------------- 設定
@@ -155,6 +157,8 @@ class DB:
         CREATE TABLE IF NOT EXISTS ops(
           n INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, path TEXT, body TEXT);
         CREATE TABLE IF NOT EXISTS restored(record_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS aliases(
+          title TEXT, artist TEXT, record_id TEXT, PRIMARY KEY(title, artist));
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
         CREATE INDEX IF NOT EXISTS fp_side ON fp(side);
         """)
@@ -195,6 +199,25 @@ class DB:
                 if rid != exclude and norm(t) == norm(title) and norm(a) == norm(artist):
                     return (rid,)
         return None
+
+    # --- アプリで名前を変えた盤は、AudD が返す名前と合わなくなるので、元の名前も覚えておく
+    def add_alias(self, title, artist, rid):
+        with self.lock:
+            self.c.execute("INSERT OR REPLACE INTO aliases VALUES(?,?,?)", (norm(title), norm(artist), rid))
+            self.c.commit()
+
+    def find_alias(self, title, artist, label):
+        """元の名前から盤を探す → (id,) か None"""
+        with self.lock:
+            row = self.c.execute("SELECT record_id FROM aliases WHERE title=? AND artist=?",
+                                 (norm(title), norm(artist))).fetchone()
+            if not row:
+                return None
+            labels = {lab for _, lab, _ in self.sides_of(row[0])}
+            free = {lab for _, lab in self.unlearned_sides(row[0])}
+        # 音を覚えた面なら指紋で当たるはず。当たらなかったのだから、別の盤とみなす
+        ok = (label not in labels or label in free) if label else bool(free)
+        return (row[0],) if labels and ok else None
 
     # --- クラウドから戻した面は、回数はあるが指紋がない（まだ音を覚えていない）
     def unlearned_sides(self, record_id):
@@ -319,6 +342,7 @@ class DB:
         with self.lock:
             for num, label, _ in self.sides_of(rid):
                 self.join_side(num, other, label, track, artist)
+            self.c.execute("UPDATE aliases SET record_id=? WHERE record_id=?", (other, rid))
             self.delete_record_if_empty(rid)
 
     def needs_restore(self):
@@ -354,7 +378,15 @@ class DB:
             self.c.commit()
         return len(records) - len(have & {r["id"] for r in records}), joined
 
-    def join_restored(self, rid):
+    def join_same_names(self):
+        """Pi で作った盤のうち、クラウドから戻した盤と同じ名前になったものをまとめる → その名前"""
+        out = []
+        for rid, title in self.rows("SELECT id, title FROM records WHERE id NOT IN (SELECT record_id FROM restored)"):
+            if self.join_restored(rid, by_track=False):
+                out.append(title)
+        return out
+
+    def join_restored(self, rid, by_track=True):
         """Pi で作った盤 rid が、クラウドから戻した盤と同じならまとめる"""
         with self.lock:
             row = self.c.execute("SELECT title, artist FROM records WHERE id=?", (rid,)).fetchone()
@@ -366,7 +398,7 @@ class DB:
             other = self.find_record(row[0], row[1], exclude=rid)
             if other and not self.is_restored(other[0]):
                 other = None
-            if not other:
+            if not other and by_track:
                 hits = {h[1] for h in (self.unlearned_by_track(t, row[1]) for t in tracks) if h}
                 hits = {h for h in hits if self.is_restored(h)}
                 other = (hits.pop(),) if len(hits) == 1 else None
@@ -376,6 +408,7 @@ class DB:
                 t = self.c.execute("SELECT p.track FROM plays p JOIN sides s ON s.id=p.side_id "
                                    "WHERE s.num=? AND p.track<>'' LIMIT 1", (num,)).fetchone()
                 self.join_side(num, other[0], label, t[0] if t else "", row[1])
+            self.c.execute("UPDATE aliases SET record_id=? WHERE record_id=?", (other[0], rid))
             self.delete_record_if_empty(rid)
             return True
 
@@ -387,7 +420,7 @@ class DB:
                 self.c.execute("DELETE FROM fp WHERE side=?", (num,))
                 self.c.execute("DELETE FROM plays WHERE side_id=?", (sid,))
             self.c.execute("DELETE FROM sides WHERE record_id=?", (rid,))
-            for table in ("mb_pending", "audd_fail", "restored"):
+            for table in ("mb_pending", "audd_fail", "restored", "aliases"):
                 self.c.execute(f"DELETE FROM {table} WHERE record_id=?", (rid,))
             self.c.execute("DELETE FROM records WHERE id=?", (rid,))
             self._op("DELETE", f"records?id=eq.{rid}")           # 面と再生もいっしょに消える
@@ -723,7 +756,6 @@ def _sync_once(db, cfg):
             supabase_req(url, key, method, path, body)
             db.done_op(n)
         # アプリで付けた名前・面の名前を Pi 側にも合わせる（クラウドの名前が正）
-        named = []
         names = {r[0]: (r[1], r[2]) for r in db.rows("SELECT id, title, artist FROM records")}
         for r in supabase_get(url, key, "records?select=id,title,artist"):
             cur = names.get(r["id"])
@@ -734,17 +766,16 @@ def _sync_once(db, cfg):
                                  "THEN 'manual' ELSE source END WHERE id=?", (new[0], new[1], r["id"]))
                     db.c.commit()
                 log(f"アプリで付けた名前を反映: {cur[0]} → {new[0]}")
-                if cur[0].startswith("未登録"):
-                    named.append(r["id"])
+                if not cur[0].startswith("未登録"):
+                    db.add_alias(cur[0], cur[1], r["id"])
         labels = {r[0]: r[1] for r in db.rows("SELECT id, label FROM sides")}
         for r in supabase_get(url, key, "sides?select=id,label"):
             if r["id"] in labels and r.get("label") and labels[r["id"]] != r["label"]:
                 with db.lock:
                     db.c.execute("UPDATE sides SET label=? WHERE id=?", (r["label"], r["id"]))
                     db.c.commit()
-        for rid in named:            # 名前を付けたら、クラウドから戻した盤と同じだった
-            if db.join_restored(rid):
-                log("前の記録の同じ盤にまとめました")
+        for title in db.join_same_names():     # アプリで同じ名前にした盤は1枚にまとめる
+            log(f"前の記録の同じ盤にまとめました: {title}")
         if recs or sides or plays or ops:
             log(f"クラウドに同期しました（レコード{len(recs)} 面{len(sides)} 再生{len(plays)}）")
         return True
@@ -1038,7 +1069,7 @@ class Counter:
         other = self.db.find_record(title, artist)
         if not other:
             hit = self.db.unlearned_by_track(res["title"], artist)
-            other = (hit[1],) if hit else None
+            other = (hit[1],) if hit else self.db.find_alias(title, artist, guess)
         joined = bool(other) and other[0] != rid
         if joined:
             new = self.db.join_side(num, other[0], guess, res["title"], artist)
@@ -1072,6 +1103,7 @@ class Counter:
         guess = self.guess_label(res)
         row = self.db.find_record(title, artist)
         hit = self.db.unlearned_by_track(res["title"], artist, row[0] if row else None)
+        row = row or (None if hit else self.db.find_alias(title, artist, guess))
         if hit:
             num = hit[0]                 # 前にも同じ曲で判定した面
         elif row is None:
